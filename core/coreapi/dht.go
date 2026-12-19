@@ -108,6 +108,9 @@ func provideKeys(ctx context.Context, r routing.Routing, cids []cid.Cid) error {
 }
 
 func provideKeysRec(ctx context.Context, r routing.Routing, bs blockstore.Blockstore, cids []cid.Cid) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	provided := cidutil.NewStreamingSet()
 
 	// dag.Walk runs in the background while newly discovered CIDs are
