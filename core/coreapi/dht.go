@@ -108,28 +108,53 @@ func provideKeys(ctx context.Context, r routing.Routing, cids []cid.Cid) error {
 }
 
 func provideKeysRec(ctx context.Context, r routing.Routing, bs blockstore.Blockstore, cids []cid.Cid) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	provided := cidutil.NewStreamingSet()
 
-	errCh := make(chan error)
+	// dag.Walk runs in the background while newly discovered CIDs are
+	// announced through provided.New. Signal completion so this function
+	// does not wait forever after a successful walk.
+	walkDone := make(chan error, 1)
 	go func() {
 		dserv := dag.NewDAGService(blockservice.New(bs, offline.Exchange(bs)))
 		for _, c := range cids {
-			err := dag.Walk(ctx, dag.GetLinksDirect(dserv), c, provided.Visitor(ctx))
-			if err != nil {
-				errCh <- err
+			if err := dag.Walk(ctx, dag.GetLinksDirect(dserv), c, provided.Visitor(ctx)); err != nil {
+				walkDone <- err
+				return
 			}
 		}
+		walkDone <- nil
 	}()
+
+	provide := func(k cid.Cid) error {
+		return r.Provide(ctx, k, true)
+	}
 
 	for {
 		select {
 		case k := <-provided.New:
-			err := r.Provide(ctx, k, true)
+			if err := provide(k); err != nil {
+				return err
+			}
+		case err := <-walkDone:
 			if err != nil {
 				return err
 			}
-		case err := <-errCh:
-			return err
+
+			// The walk has finished, but its final discoveries may still be
+			// queued. Publish those before returning.
+			for {
+				select {
+				case k := <-provided.New:
+					if err := provide(k); err != nil {
+						return err
+					}
+				default:
+					return nil
+				}
+			}
 		case <-ctx.Done():
 			return ctx.Err()
 		}
