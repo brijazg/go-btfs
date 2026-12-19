@@ -2,6 +2,7 @@ package cheque
 
 import (
 	"fmt"
+	"github.com/bittorrent/go-btfs/utils"
 	"io"
 	"time"
 
@@ -16,8 +17,11 @@ var ChequeReceiveHistoryPeerCmd = &cmds.Command{
 	Arguments: []cmds.Argument{
 		cmds.StringArg("peer-id", true, false, "The peer id of cheques received."),
 	},
-
 	Run: func(req *cmds.Request, res cmds.ResponseEmitter, env cmds.Environment) error {
+		err := utils.CheckSimpleMode(env)
+		if err != nil {
+			return err
+		}
 
 		var listRet ChequeRecords
 		peer_id := req.Arguments[0]
@@ -32,6 +36,7 @@ var ChequeReceiveHistoryPeerCmd = &cmds.Command{
 		for _, v := range records {
 			recordsRet = append(recordsRet, chequeRecordRet{
 				PeerId:      peer_id,
+				Token:       v.Token,
 				Vault:       v.Vault,
 				Beneficiary: v.Beneficiary,
 				Amount:      v.Amount,

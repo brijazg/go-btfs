@@ -5,23 +5,23 @@ import (
 	"testing"
 	"time"
 
-	btns "github.com/TRON-US/go-btns"
-	pb "github.com/TRON-US/go-btns/pb"
-	opts "github.com/TRON-US/interface-go-btfs-core/options/namesys"
+	btns "github.com/bittorrent/go-btns"
+	pb "github.com/bittorrent/go-btns/pb"
+	opts "github.com/bittorrent/interface-go-btfs-core/options/namesys"
 
 	ds "github.com/ipfs/go-datastore"
 	dssync "github.com/ipfs/go-datastore/sync"
 	mockrouting "github.com/ipfs/go-ipfs-routing/mock"
 	offline "github.com/ipfs/go-ipfs-routing/offline"
 	path "github.com/ipfs/go-path"
-	ci "github.com/libp2p/go-libp2p-core/crypto"
-	peer "github.com/libp2p/go-libp2p-core/peer"
-	pstore "github.com/libp2p/go-libp2p-core/peerstore"
-	routing "github.com/libp2p/go-libp2p-core/routing"
-	"github.com/libp2p/go-libp2p-core/test"
-	pstoremem "github.com/libp2p/go-libp2p-peerstore/pstoremem"
 	record "github.com/libp2p/go-libp2p-record"
 	testutil "github.com/libp2p/go-libp2p-testing/net"
+	ci "github.com/libp2p/go-libp2p/core/crypto"
+	peer "github.com/libp2p/go-libp2p/core/peer"
+	pstore "github.com/libp2p/go-libp2p/core/peerstore"
+	routing "github.com/libp2p/go-libp2p/core/routing"
+	"github.com/libp2p/go-libp2p/core/test"
+	pstoremem "github.com/libp2p/go-libp2p/p2p/host/peerstore/pstoremem"
 )
 
 func TestResolverValidation(t *testing.T) {
@@ -47,8 +47,10 @@ func testResolverValidation(t *testing.T, keyType int) {
 	ctx := context.Background()
 	rid := testutil.RandIdentityOrFatal(t)
 	dstore := dssync.MutexWrap(ds.NewMapDatastore())
-	peerstore := pstoremem.NewPeerstore()
-
+	peerstore, err := pstoremem.NewPeerstore()
+	if err != nil {
+		t.Fatal(err)
+	}
 	vstore := newMockValueStore(rid, dstore, peerstore)
 	resolver := NewIpnsResolver(vstore)
 
@@ -70,7 +72,7 @@ func testResolverValidation(t *testing.T, keyType int) {
 	}
 
 	// Resolve entry
-	resp, err := resolve(ctx, resolver, id.Pretty(), opts.DefaultResolveOpts())
+	resp, err := resolve(ctx, resolver, id.String(), opts.DefaultResolveOpts())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +92,7 @@ func testResolverValidation(t *testing.T, keyType int) {
 	}
 
 	// Record should fail validation because entry is expired
-	_, err = resolve(ctx, resolver, id.Pretty(), opts.DefaultResolveOpts())
+	_, err = resolve(ctx, resolver, id.String(), opts.DefaultResolveOpts())
 	if err == nil {
 		t.Fatal("ValidateIpnsRecord should have returned error")
 	}
@@ -106,7 +108,7 @@ func testResolverValidation(t *testing.T, keyType int) {
 
 	// Record should fail validation because public key defined by
 	// btns path doesn't match record signature
-	_, err = resolve(ctx, resolver, id2.Pretty(), opts.DefaultResolveOpts())
+	_, err = resolve(ctx, resolver, id2.String(), opts.DefaultResolveOpts())
 	if err == nil {
 		t.Fatal("ValidateIpnsRecord should have failed signature verification")
 	}
@@ -124,7 +126,7 @@ func testResolverValidation(t *testing.T, keyType int) {
 
 	// Record should fail validation because public key defined by
 	// ipns path doesn't match record signature
-	_, err = resolve(ctx, resolver, id2.Pretty(), opts.DefaultResolveOpts())
+	_, err = resolve(ctx, resolver, id2.String(), opts.DefaultResolveOpts())
 	if err == nil {
 		t.Fatal("ValidateIpnsRecord should have failed signature verification")
 	}

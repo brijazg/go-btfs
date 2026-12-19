@@ -14,19 +14,20 @@ import (
 
 	"github.com/bittorrent/go-btfs/core"
 	"github.com/bittorrent/go-btfs/core/coreunix"
+	ci "github.com/libp2p/go-libp2p/core/crypto"
 
-	chunker "github.com/TRON-US/go-btfs-chunker"
-	files "github.com/TRON-US/go-btfs-files"
-	ecies "github.com/TRON-US/go-eccrypto"
-	mfs "github.com/TRON-US/go-mfs"
-	ft "github.com/TRON-US/go-unixfs"
-	unixfile "github.com/TRON-US/go-unixfs/file"
-	"github.com/TRON-US/go-unixfs/importer/helpers"
-	uio "github.com/TRON-US/go-unixfs/io"
-	ftutil "github.com/TRON-US/go-unixfs/util"
-	coreiface "github.com/TRON-US/interface-go-btfs-core"
-	options "github.com/TRON-US/interface-go-btfs-core/options"
-	path "github.com/TRON-US/interface-go-btfs-core/path"
+	chunker "github.com/bittorrent/go-btfs-chunker"
+	files "github.com/bittorrent/go-btfs-files"
+	ecies "github.com/bittorrent/go-eccrypto"
+	mfs "github.com/bittorrent/go-mfs"
+	ft "github.com/bittorrent/go-unixfs"
+	unixfile "github.com/bittorrent/go-unixfs/file"
+	"github.com/bittorrent/go-unixfs/importer/helpers"
+	uio "github.com/bittorrent/go-unixfs/io"
+	ftutil "github.com/bittorrent/go-unixfs/util"
+	coreiface "github.com/bittorrent/interface-go-btfs-core"
+	options "github.com/bittorrent/interface-go-btfs-core/options"
+	path "github.com/bittorrent/interface-go-btfs-core/path"
 
 	blockservice "github.com/ipfs/go-blockservice"
 	cid "github.com/ipfs/go-cid"
@@ -37,8 +38,8 @@ import (
 	dag "github.com/ipfs/go-merkledag"
 	dagtest "github.com/ipfs/go-merkledag/test"
 	"github.com/ipfs/go-path/resolver"
-	"github.com/libp2p/go-libp2p-core/peer"
-	"github.com/prometheus/common/log"
+	"github.com/libp2p/go-libp2p/core/peer"
+	// "github.com/prometheus/common/log"
 )
 
 type UnixfsAPI CoreAPI
@@ -52,7 +53,7 @@ func getOrCreateNilNode() (*core.IpfsNode, error) {
 			return
 		}
 		node, err := core.NewNode(context.Background(), &core.BuildCfg{
-			//TODO: need this to be true or all files
+			// TODO: need this to be true or all files
 			// hashed will be stored in memory!
 			NilRepo: true,
 		})
@@ -81,13 +82,17 @@ func (api *UnixfsAPI) Add(ctx context.Context, filesNode files.Node, opts ...opt
 	// check if repo will exceed storage limit if added
 	// TODO: this doesn't handle the case if the hashed file is already in blocks (deduplicated)
 	// TODO: conditional GC is disabled due to it is somehow not possible to pass the size to the daemon
-	//if err := corerepo.ConditionalGC(req.Context(), n, uint64(size)); err != nil {
+	// if err := corerepo.ConditionalGC(req.Context(), n, uint64(size)); err != nil {
 	//	res.SetError(err, cmds.ErrNormal)
 	//	return
-	//}
+	// }
 
 	if settings.NoCopy && !(cfg.Experimental.FilestoreEnabled || cfg.Experimental.UrlstoreEnabled) {
-		return nil, fmt.Errorf("either the filestore or the urlstore must be enabled to use nocopy, see: https://git.io/vNItf")
+		return nil, fmt.Errorf(`either the filestore or the urlstore must be enabled to use nocopy
+		How to enable:
+		1.btfs config --json Experimental.FilestoreEnabled true
+		2.Then restart your BTFS node to reload your config.
+		3.Finally, when adding files with btfs add, pass the --nocopy flag to use the filestore instead of copying the files into your local BTFS repo.`)
 	}
 
 	addblockstore := api.blockstore
@@ -124,10 +129,10 @@ func (api *UnixfsAPI) Add(ctx context.Context, filesNode files.Node, opts ...opt
 			DAGService: dserv,
 			syncFn: func() error {
 				ds := api.repo.Datastore()
-				if err := ds.Sync(bstore.BlockPrefix); err != nil {
+				if err := ds.Sync(ctx, bstore.BlockPrefix); err != nil {
 					return err
 				}
-				return ds.Sync(filestore.FilestorePrefix)
+				return ds.Sync(ctx, filestore.FilestorePrefix)
 			},
 		}
 	}
@@ -147,6 +152,11 @@ func (api *UnixfsAPI) Add(ctx context.Context, filesNode files.Node, opts ...opt
 	fileAdder.RawLeaves = settings.RawLeaves
 	fileAdder.NoCopy = settings.NoCopy
 	fileAdder.CidBuilder = prefix
+
+	fileAdder.PreserveMode = settings.PreserveMode
+	fileAdder.PreserveMtime = settings.PreserveMtime
+	fileAdder.FileMode = settings.Mode
+	fileAdder.FileMtime = settings.Mtime
 
 	switch settings.Layout {
 	case options.BalancedLayout:
@@ -182,14 +192,14 @@ func (api *UnixfsAPI) Add(ctx context.Context, filesNode files.Node, opts ...opt
 		if pubKey == "" {
 			peerId := settings.PeerId
 			if peerId == "" {
-				peerId = api.identity.Pretty()
+				peerId = api.identity.String()
 			}
 			pubKey, err = peerId2pubkey(peerId)
 			if err != nil {
 				return nil, err
 			}
 		}
-		log.Infof("The file will be encrypted with pubkey: %s", settings.Pubkey)
+		// log.Infof("The file will be encrypted with pubkey: %s", settings.Pubkey)
 		switch f := filesNode.(type) {
 		case files.File:
 			bytes, err := ioutil.ReadAll(f)
@@ -251,9 +261,9 @@ func (api *UnixfsAPI) Add(ctx context.Context, filesNode files.Node, opts ...opt
 		} else {
 			return nil, fmt.Errorf("unexpected files.Directory type [%T]", dir)
 		}
-		nd, err = rsfileAdder.AddAllAndPin(filesNode)
+		nd, err = rsfileAdder.AddAllAndPin(ctx, filesNode)
 	} else {
-		nd, err = fileAdder.AddAllAndPin(filesNode)
+		nd, err = fileAdder.AddAllAndPin(ctx, filesNode)
 	}
 	if err != nil {
 		return nil, err
@@ -276,7 +286,7 @@ func notSupport(f interface{}) error {
 }
 
 func peerId2pubkey(peerId string) (string, error) {
-	id, err := peer.IDB58Decode(peerId)
+	id, err := peer.Decode(peerId)
 	if err != nil {
 		return "", err
 	}
@@ -284,8 +294,7 @@ func peerId2pubkey(peerId string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-
-	bytes, err := publicKey.Bytes()
+	bytes, err := ci.MarshalPublicKey(publicKey)
 	if err != nil {
 		return "", err
 	}
@@ -464,7 +473,7 @@ func (api *UnixfsAPI) getPrivateKey(input string) (string, error) {
 	var bytes []byte
 	var err error
 	if privKey == "" {
-		bytes, err = api.privateKey.Bytes()
+		bytes, err = ci.MarshalPrivateKey(api.privateKey)
 		if err != nil {
 			return "", err
 		}
@@ -626,13 +635,13 @@ func (api *UnixfsAPI) RemoveMetadata(ctx context.Context, p path.Path, m string,
 }
 
 func (api *UnixfsAPI) processLink(ctx context.Context, linkres ft.LinkResult, settings *options.UnixfsLsSettings) coreiface.DirEntry {
+	if linkres.Err != nil {
+		return coreiface.DirEntry{Err: linkres.Err}
+	}
+
 	lnk := coreiface.DirEntry{
 		Name: linkres.Link.Name,
 		Cid:  linkres.Link.Cid,
-		Err:  linkres.Err,
-	}
-	if lnk.Err != nil {
-		return lnk
 	}
 
 	switch lnk.Cid.Type() {
@@ -667,6 +676,8 @@ func (api *UnixfsAPI) processLink(ctx context.Context, linkres ft.LinkResult, se
 				lnk.Target = string(d.Data())
 			}
 			lnk.Size = d.FileSize()
+			lnk.Mode = d.Mode()
+			lnk.ModTime = d.ModTime()
 		}
 	}
 
@@ -680,7 +691,7 @@ func (api *UnixfsAPI) lsFromLinksAsync(ctx context.Context, dir uio.Directory, s
 		defer close(out)
 		for l := range dir.EnumLinksAsync(ctx) {
 			select {
-			case out <- api.processLink(ctx, l, settings): //TODO: perf: processing can be done in background and in parallel
+			case out <- api.processLink(ctx, l, settings): // TODO: perf: processing can be done in background and in parallel
 			case <-ctx.Done():
 				return
 			}
@@ -695,7 +706,7 @@ func (api *UnixfsAPI) lsFromLinks(ctx context.Context, ndlinks []*ipld.Link, set
 	for _, l := range ndlinks {
 		lr := ft.LinkResult{Link: &ipld.Link{Name: l.Name, Size: l.Size, Cid: l.Cid}}
 
-		links <- api.processLink(ctx, lr, settings) //TODO: can be parallel if settings.Async
+		links <- api.processLink(ctx, lr, settings) // TODO: can be parallel if settings.Async
 	}
 	close(links)
 	return links, nil

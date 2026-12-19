@@ -66,6 +66,9 @@ type StoredTransaction struct {
 // limit and nonce management.
 type Service interface {
 	io.Closer
+	SenderAddress(ctx context.Context) (addr common.Address)
+	EthereumAddress(ctx context.Context) (addr common.Address)
+	OverlayEthAddress(ctx context.Context) (addr common.Address)
 	// Send creates a transaction based on the request and sends it.
 	Send(ctx context.Context, request *TxRequest) (txHash common.Hash, err error)
 	// Call simulate a transaction based on the request.
@@ -88,6 +91,8 @@ type Service interface {
 	CancelTransaction(ctx context.Context, originalTxHash common.Hash) (common.Hash, error)
 	// BalanceAt get btt balance from backend
 	BttBalanceAt(ctx context.Context, address common.Address, block *big.Int) (*big.Int, error)
+	// MyBttBalance get btt balance of current BTTC address
+	MyBttBalance(ctx context.Context) (*big.Int, error)
 }
 
 type transactionService struct {
@@ -135,6 +140,18 @@ func NewService(backend Backend, signer crypto.Signer, store storage.StateStorer
 	return t, nil
 }
 
+func (t *transactionService) SenderAddress(ctx context.Context) (addr common.Address) {
+	return t.sender
+}
+
+func (t *transactionService) EthereumAddress(ctx context.Context) (addr common.Address) {
+	return t.sender
+}
+
+func (t *transactionService) OverlayEthAddress(ctx context.Context) (addr common.Address) {
+	return t.sender
+}
+
 // Send creates and signs a transaction based on the request and sends it.
 func (t *transactionService) Send(ctx context.Context, request *TxRequest) (txHash common.Hash, err error) {
 	t.lock.Lock()
@@ -167,6 +184,9 @@ func (t *transactionService) Send(ctx context.Context, request *TxRequest) (txHa
 		return common.Hash{}, err
 	}
 
+	// checkNextNonce
+	//t.checkNextNonce(nonce)
+
 	txHash = signedTx.Hash()
 
 	err = t.store.Put(storedTransactionKey(txHash), StoredTransaction{
@@ -191,6 +211,30 @@ func (t *transactionService) Send(ctx context.Context, request *TxRequest) (txHa
 	t.waitForPendingTx(txHash)
 
 	return signedTx.Hash(), nil
+}
+
+func (t *transactionService) checkNextNonce(lastNonce uint64) {
+	ctx, cancel := context.WithTimeout(context.TODO(), time.Second*3)
+	defer cancel()
+
+	for true {
+		time.Sleep(time.Duration(time.Second) * 1)
+		nonce, err := t.nextNonce(ctx)
+		if err != nil {
+			return
+		}
+		if nonce > lastNonce {
+			return
+		}
+
+		fmt.Println("check next nonce ... lastNonce = ", lastNonce, time.Now())
+
+		select {
+		case <-ctx.Done():
+			fmt.Println("check next nonce, it does not get next nonce.")
+		default:
+		}
+	}
 }
 
 func (t *transactionService) waitForPendingTx(txHash common.Hash) {
@@ -265,13 +309,12 @@ func prepareTransaction(ctx context.Context, request *TxRequest, from common.Add
 
 	var gasPrice *big.Int
 	if request.GasPrice == nil {
-		/*
-			gasPrice, err = backend.SuggestGasPrice(ctx)
-			if err != nil {
-				return nil, err
-			}
-		*/
-		gasPrice = big.NewInt(300000000000000)
+		gasPrice, err = backend.SuggestGasPrice(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		//gasPrice = big.NewInt(300000000000000)
 	} else {
 		gasPrice = request.GasPrice
 	}
@@ -314,22 +357,24 @@ func (t *transactionService) nextNonce(ctx context.Context) (uint64, error) {
 		return 0, err
 	}
 
-	var nonce uint64
-	err = t.store.Get(t.nonceKey(), &nonce)
-	if err != nil {
-		// If no nonce was found locally used whatever we get from the backend.
-		if errors.Is(err, storage.ErrNotFound) {
-			return onchainNonce, nil
-		}
-		return 0, err
-	}
+	return onchainNonce, nil
 
-	// If the nonce onchain is larger than what we have there were external
-	// transactions and we need to update our nonce.
-	if onchainNonce > nonce {
-		return onchainNonce, nil
-	}
-	return nonce, nil
+	//var nonce uint64
+	//err = t.store.Get(t.nonceKey(), &nonce)
+	//if err != nil {
+	//	// If no nonce was found locally used whatever we get from the backend.
+	//	if errors.Is(err, storage.ErrNotFound) {
+	//		return onchainNonce, nil
+	//	}
+	//	return 0, err
+	//}
+	//
+	//// If the nonce onchain is larger than what we have there were external
+	//// transactions and we need to update our nonce.
+	//if onchainNonce > nonce {
+	//	return onchainNonce, nil
+	//}
+	//return nonce, nil
 }
 
 func (t *transactionService) putNonce(nonce uint64) error {
@@ -488,4 +533,8 @@ func (t *transactionService) Close() error {
 
 func (t *transactionService) BttBalanceAt(ctx context.Context, address common.Address, block *big.Int) (*big.Int, error) {
 	return t.backend.BalanceAt(ctx, address, block)
+}
+
+func (t *transactionService) MyBttBalance(ctx context.Context) (*big.Int, error) {
+	return t.BttBalanceAt(ctx, t.sender, nil)
 }

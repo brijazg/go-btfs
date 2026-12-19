@@ -14,7 +14,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/bittorrent/go-btfs-cmds"
+	cmds "github.com/bittorrent/go-btfs-cmds"
 
 	"github.com/dustin/go-humanize"
 	logging "github.com/ipfs/go-log"
@@ -34,7 +34,9 @@ var (
 	srcProperties      string
 )
 
-/* can be dir of `btfs` or path like `/private/var/folders/q0/lc8cmwd93gv50ygrsy3bwfyc0000gn/T`,
+/*
+	can be dir of `btfs` or path like `/private/var/folders/q0/lc8cmwd93gv50ygrsy3bwfyc0000gn/T`,
+
 depends on how `btfs` is called
 */
 func init() {
@@ -409,7 +411,10 @@ func move(src string, dst string) error {
 	if err := copyDir(src, dst); err != nil {
 		return err
 	}
-	return os.RemoveAll(src)
+	if err := os.RemoveAll(src); err != nil {
+		fmt.Println("remove old path failed: %w", err)
+	}
+	return nil
 }
 
 func copyDir(src string, dst string) error {

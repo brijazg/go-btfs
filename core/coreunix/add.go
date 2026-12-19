@@ -6,24 +6,26 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	gopath "path"
 	"strconv"
+	"time"
 
-	chunker "github.com/TRON-US/go-btfs-chunker"
-	"github.com/TRON-US/go-btfs-files"
-	"github.com/TRON-US/go-btfs-pinner"
-	"github.com/TRON-US/go-mfs"
-	"github.com/TRON-US/go-unixfs"
-	"github.com/TRON-US/go-unixfs/importer/balanced"
-	ihelper "github.com/TRON-US/go-unixfs/importer/helpers"
-	"github.com/TRON-US/go-unixfs/importer/trickle"
-	uio "github.com/TRON-US/go-unixfs/io"
-	ftutil "github.com/TRON-US/go-unixfs/util"
-	coreiface "github.com/TRON-US/interface-go-btfs-core"
-	"github.com/TRON-US/interface-go-btfs-core/path"
+	chunker "github.com/bittorrent/go-btfs-chunker"
+	files "github.com/bittorrent/go-btfs-files"
+	"github.com/bittorrent/go-mfs"
+	"github.com/bittorrent/go-unixfs"
+	"github.com/bittorrent/go-unixfs/importer/balanced"
+	ihelper "github.com/bittorrent/go-unixfs/importer/helpers"
+	"github.com/bittorrent/go-unixfs/importer/trickle"
+	uio "github.com/bittorrent/go-unixfs/io"
+	ftutil "github.com/bittorrent/go-unixfs/util"
+	coreiface "github.com/bittorrent/interface-go-btfs-core"
+	"github.com/bittorrent/interface-go-btfs-core/path"
 	"github.com/ipfs/go-cid"
 	bstore "github.com/ipfs/go-ipfs-blockstore"
-	"github.com/ipfs/go-ipfs-posinfo"
+	pin "github.com/ipfs/go-ipfs-pinner"
+	posinfo "github.com/ipfs/go-ipfs-posinfo"
 	ipld "github.com/ipfs/go-ipld-format"
 	logging "github.com/ipfs/go-log"
 	dag "github.com/ipfs/go-merkledag"
@@ -94,6 +96,11 @@ type Adder struct {
 	liveNodes        uint64
 	TokenMetadata    string
 	PinDuration      int64
+
+	PreserveMtime bool
+	PreserveMode  bool
+	FileMode      os.FileMode
+	FileMtime     time.Time
 }
 
 func (adder *Adder) GcLocker() bstore.GCLocker {
@@ -176,6 +183,9 @@ func (adder *Adder) add(reader io.Reader, dirTreeBytes []byte) (ipld.Node, error
 		CidBuilder:    adder.CidBuilder,
 		TokenMetadata: metaBytes,
 		ChunkSize:     chunkSize,
+
+		FileMode:    adder.FileMode,
+		FileModTime: adder.FileMtime,
 	}
 
 	db, err := params.New(chnk)
@@ -256,32 +266,27 @@ func (adder *Adder) curRootNode() (ipld.Node, error) {
 
 // Recursively pins the root node of Adder and
 // writes the pin state to the backing datastore.
-func (adder *Adder) PinRoot(root ipld.Node) error {
+func (adder *Adder) PinRoot(ctx context.Context, root ipld.Node) error {
 	if !adder.Pin {
 		return nil
 	}
 
 	rnk := root.Cid()
 
-	err := adder.dagService.Add(adder.ctx, root)
+	err := adder.dagService.Add(ctx, root)
 	if err != nil {
 		return err
 	}
 
 	if adder.tempRoot.Defined() {
-		err := adder.pinning.Unpin(adder.ctx, adder.tempRoot, true)
+		err := adder.pinning.Unpin(ctx, adder.tempRoot, true)
 		if err != nil {
 			return err
 		}
 		adder.tempRoot = rnk
 	}
-
-	dur, err := pin.ExpiresAtWithUnitAndCount(pin.DefaultDurationUnit, adder.PinDuration)
-	if err != nil {
-		return err
-	}
-	adder.pinning.PinWithMode(rnk, dur, pin.Recursive)
-	return adder.pinning.Flush(adder.ctx)
+	adder.pinning.PinWithMode(rnk, pin.Recursive)
+	return adder.pinning.Flush(ctx)
 }
 
 // outputDirs outputs directory dagnodes in a postorder DFS pattern.
@@ -368,21 +373,21 @@ func (adder *Adder) addNode(node ipld.Node, path string) error {
 }
 
 // AddAllAndPin adds the given request's files and pin them.
-func (adder *Adder) AddAllAndPin(file files.Node) (ipld.Node, error) {
+func (adder *Adder) AddAllAndPin(ctx context.Context, file files.Node) (ipld.Node, error) {
 	if adder.Pin {
-		adder.unlocker = adder.gcLocker.PinLock()
+		adder.unlocker = adder.gcLocker.PinLock(ctx)
 	}
 	defer func() {
 		if adder.unlocker != nil {
-			adder.unlocker.Unlock()
+			adder.unlocker.Unlock(ctx)
 		}
 	}()
 
-	if err := adder.addFileNode("", file, true); err != nil {
+	if err := adder.addFileNode(ctx, "", file, true); err != nil {
 		return nil, err
 	}
 
-	nd, err := adder.addToMfs(file)
+	nd, err := adder.addToMfs(ctx, file)
 	if err != nil {
 		return nil, err
 	}
@@ -390,11 +395,11 @@ func (adder *Adder) AddAllAndPin(file files.Node) (ipld.Node, error) {
 	if !adder.Pin {
 		return nd, nil
 	}
-	return nd, adder.PinRoot(nd)
+	return nd, adder.PinRoot(ctx, nd)
 }
 
 // addToMfs adds the given file(s) to MFS and return the root.
-func (adder *Adder) addToMfs(file files.Node) (ipld.Node, error) {
+func (adder *Adder) addToMfs(ctx context.Context, file files.Node) (ipld.Node, error) {
 
 	// get root
 	mr, err := adder.mfsRoot()
@@ -458,15 +463,23 @@ func (adder *Adder) addToMfs(file files.Node) (ipld.Node, error) {
 	if !adder.Pin {
 		return nd, nil
 	}
-	return nd, adder.PinRoot(nd)
+	return nd, adder.PinRoot(ctx, nd)
 }
 
-func (adder *Adder) addFileNode(path string, file files.Node, toplevel bool) error {
+func (adder *Adder) addFileNode(ctx context.Context, path string, file files.Node, toplevel bool) error {
 	defer file.Close()
 
-	err := adder.maybePauseForGC()
+	err := adder.maybePauseForGC(ctx)
 	if err != nil {
 		return err
+	}
+
+	if adder.PreserveMtime {
+		adder.FileMtime = file.ModTime()
+	}
+
+	if adder.PreserveMode {
+		adder.FileMode = file.Mode()
 	}
 
 	if adder.liveNodes >= liveCacheSize {
@@ -485,7 +498,7 @@ func (adder *Adder) addFileNode(path string, file files.Node, toplevel bool) err
 
 	switch f := file.(type) {
 	case files.Directory:
-		return adder.addDir(path, f, toplevel)
+		return adder.addDir(ctx, path, f, toplevel)
 	case *files.Symlink:
 		return adder.addSymlink(path, f)
 	case files.File:
@@ -533,7 +546,7 @@ func (adder *Adder) addFile(path string, file files.File) error {
 	return adder.addNode(dagnode, path)
 }
 
-func (adder *Adder) addDir(path string, dir files.Directory, toplevel bool) error {
+func (adder *Adder) addDir(ctx context.Context, path string, dir files.Directory, toplevel bool) error {
 	log.Infof("adding directory: %s", path)
 
 	if !(toplevel && path == "") { // !toplevel || path != ''
@@ -554,7 +567,7 @@ func (adder *Adder) addDir(path string, dir files.Directory, toplevel bool) erro
 	it := dir.Entries()
 	for it.Next() {
 		fpath := gopath.Join(path, it.Name())
-		err := adder.addFileNode(fpath, it.Node(), false)
+		err := adder.addFileNode(ctx, fpath, it.Node(), false)
 		if err != nil {
 			return err
 		}
@@ -572,8 +585,7 @@ func (adder *Adder) convertMetadataToBytes(checkString bool) ([]byte, error) {
 	// If not, return zero and error.
 	if checkString {
 		var a interface{}
-		var err error
-		err = json.Unmarshal(b, &a)
+		var err = json.Unmarshal(b, &a)
 		if err != nil {
 			return nil, err
 		}
@@ -601,20 +613,20 @@ func (adder *Adder) appendMetadataObject(metadata []byte, o interface{}) ([]byte
 	return append(append(metadata[:len(metadata)-1], ','), b[1:]...), nil
 }
 
-func (adder *Adder) maybePauseForGC() error {
-	if adder.unlocker != nil && adder.gcLocker.GCRequested() {
+func (adder *Adder) maybePauseForGC(ctx context.Context) error {
+	if adder.unlocker != nil && adder.gcLocker.GCRequested(ctx) {
 		rn, err := adder.curRootNode()
 		if err != nil {
 			return err
 		}
 
-		err = adder.PinRoot(rn)
+		err = adder.PinRoot(ctx, rn)
 		if err != nil {
 			return err
 		}
 
-		adder.unlocker.Unlock()
-		adder.unlocker = adder.gcLocker.PinLock()
+		adder.unlocker.Unlock(ctx)
+		adder.unlocker = adder.gcLocker.PinLock(ctx)
 	}
 	return nil
 }

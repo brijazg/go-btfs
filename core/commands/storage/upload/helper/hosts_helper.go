@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math/rand"
 	"sort"
 	"sync"
 	"time"
@@ -11,17 +12,18 @@ import (
 	"github.com/bittorrent/go-btfs/chain"
 	"github.com/bittorrent/go-btfs/core/commands/storage/helper"
 	"github.com/bittorrent/go-btfs/core/corehttp/remote"
+	"github.com/bittorrent/go-btfs/core/hub"
 
-	iface "github.com/TRON-US/interface-go-btfs-core"
-	hubpb "github.com/tron-us/go-btfs-common/protos/hub"
-	nodepb "github.com/tron-us/go-btfs-common/protos/node"
+	hubpb "github.com/bittorrent/go-btfs-common/protos/hub"
+	nodepb "github.com/bittorrent/go-btfs-common/protos/node"
+	iface "github.com/bittorrent/interface-go-btfs-core"
 
-	"github.com/libp2p/go-libp2p-core/peer"
+	"github.com/libp2p/go-libp2p/core/peer"
 )
 
 const (
-	minimumHosts = 30
-	failMsg      = "failed to find more valid hosts, please try again later"
+	minimumHosts = 1
+	failMsg      = "failed to find more valid sp, please try again later"
 )
 
 type IHostsProvider interface {
@@ -36,14 +38,14 @@ type CustomizedHostsProvider struct {
 }
 
 func (p *CustomizedHostsProvider) NextValidHost() (string, error) {
-	myPeerId, err := peer.IDB58Decode(p.cp.Cfg.Identity.PeerID)
+	myPeerId, err := peer.Decode(p.cp.Cfg.Identity.PeerID)
 	if err != nil {
 		return "", err
 	}
 
 	for true {
 		if index, err := p.AddIndex(); err == nil {
-			id, err := peer.IDB58Decode(p.hosts[index])
+			id, err := peer.Decode(p.hosts[index])
 			if err != nil {
 				continue
 			}
@@ -64,7 +66,7 @@ func (p *CustomizedHostsProvider) NextValidHost() (string, error) {
 	return "", errors.New(failMsg)
 }
 
-func GetCustomizedHostsProvider(cp *ContextParams, hosts []string) IHostsProvider {
+func GetCustomizedSPProvider(cp *ContextParams, hosts []string) IHostsProvider {
 	return &CustomizedHostsProvider{
 		cp:      cp,
 		current: -1,
@@ -97,11 +99,11 @@ type HostsProvider struct {
 	needHigherPrice bool
 }
 
-func GetHostsProvider(cp *ContextParams, blacklist []string) IHostsProvider {
+func GetSPsProvider(cp *ContextParams, blacklist []string) IHostsProvider {
 	ctx, cancel := context.WithTimeout(cp.Ctx, 10*time.Minute)
 	p := &HostsProvider{
 		cp:              cp,
-		mode:            cp.Cfg.Experimental.HostsSyncMode,
+		mode:            hub.SP_MODE,
 		current:         -1,
 		blacklist:       blacklist,
 		ctx:             ctx,
@@ -109,11 +111,16 @@ func GetHostsProvider(cp *ContextParams, blacklist []string) IHostsProvider {
 		needHigherPrice: false,
 	}
 	p.init()
+	if len(p.hosts) == 0 {
+		return p
+	}
+	p.current = rand.Intn(len(p.hosts))
 	return p
 }
 
 func (p *HostsProvider) init() (err error) {
-	p.hosts, err = helper.GetHostsFromDatastore(p.cp.Ctx, p.cp.N, p.mode, minimumHosts)
+	// TODO get sp node
+	p.hosts, err = helper.GetSPsFromDatastore(p.cp.Ctx, p.cp.N, p.mode, minimumHosts)
 	if err != nil {
 		return err
 	}
@@ -161,15 +168,18 @@ func (p Peers) Swap(i int, j int) {
 func (p *HostsProvider) AddIndex() (int, error) {
 	p.Lock()
 	defer p.Unlock()
+	if len(p.hosts) == 0 {
+		return -1, errors.New(failMsg)
+	}
 	p.current++
 	if p.current >= len(p.hosts) {
-		return -1, errors.New(p.getMsg())
+		p.current = 0
 	}
 	return p.current, nil
 }
 
 func (p *HostsProvider) PickFromBackupHosts() (string, error) {
-	myPeerId, err := peer.IDB58Decode(p.cp.Cfg.Identity.PeerID)
+	myPeerId, err := peer.Decode(p.cp.Cfg.Identity.PeerID)
 	if err != nil {
 		return "", err
 	}
@@ -191,7 +201,7 @@ func (p *HostsProvider) PickFromBackupHosts() (string, error) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		id, err := peer.IDB58Decode(host)
+		id, err := peer.Decode(host)
 		if err != nil {
 			continue
 		}
@@ -227,7 +237,7 @@ func (p *HostsProvider) PickFromBackupHosts() (string, error) {
 }
 
 func (p *HostsProvider) NextValidHost() (string, error) {
-	myPeerId, err := peer.IDB58Decode(p.cp.Cfg.Identity.PeerID)
+	myPeerId, err := peer.Decode(p.cp.Cfg.Identity.PeerID)
 	if err != nil {
 		return "", err
 	}
@@ -251,11 +261,11 @@ LOOP:
 					continue LOOP
 				}
 			}
-			id, err := peer.IDB58Decode(host.NodeId)
-			//if err != nil || int64(host.StoragePriceAsk) > price {
+			id, err := peer.Decode(host.NodeId)
+			// if err != nil || int64(host.StoragePriceAsk) > price {
 			//	p.needHigherPrice = true
 			//	continue
-			//}
+			// }
 			if err != nil {
 				continue
 			}
@@ -267,7 +277,7 @@ LOOP:
 			ctx, _ := context.WithTimeout(p.ctx, 3*time.Second)
 			if err := p.cp.Api.Swarm().Connect(ctx, peer.AddrInfo{ID: id}); err != nil {
 				p.Lock()
-				p.hosts = append(p.hosts, host)
+				// p.hosts = append(p.hosts, host)
 				p.times++
 				p.Unlock()
 				continue

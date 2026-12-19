@@ -12,24 +12,24 @@ import (
 	"testing"
 	"time"
 
-	ft "github.com/TRON-US/go-unixfs"
-	importer "github.com/TRON-US/go-unixfs/importer"
-	uio "github.com/TRON-US/go-unixfs/io"
-	"github.com/TRON-US/go-unixfs/mod"
-	ftutil "github.com/TRON-US/go-unixfs/util"
 	"github.com/bittorrent/go-btfs/gc"
+	ft "github.com/bittorrent/go-unixfs"
+	importer "github.com/bittorrent/go-unixfs/importer"
+	uio "github.com/bittorrent/go-unixfs/io"
+	"github.com/bittorrent/go-unixfs/mod"
+	ftutil "github.com/bittorrent/go-unixfs/util"
 	bserv "github.com/ipfs/go-blockservice"
 	merkledag "github.com/ipfs/go-merkledag"
 
-	chunker "github.com/TRON-US/go-btfs-chunker"
-	config "github.com/TRON-US/go-btfs-config"
-	files "github.com/TRON-US/go-btfs-files"
-	coreiface "github.com/TRON-US/interface-go-btfs-core"
-	ipath "github.com/TRON-US/interface-go-btfs-core/path"
+	chunker "github.com/bittorrent/go-btfs-chunker"
+	config "github.com/bittorrent/go-btfs-config"
+	files "github.com/bittorrent/go-btfs-files"
 	"github.com/bittorrent/go-btfs/core"
 	"github.com/bittorrent/go-btfs/core/coreapi"
 	"github.com/bittorrent/go-btfs/core/coreunix"
 	"github.com/bittorrent/go-btfs/repo"
+	coreiface "github.com/bittorrent/interface-go-btfs-core"
+	ipath "github.com/bittorrent/interface-go-btfs-core/path"
 	cid "github.com/ipfs/go-cid"
 	datastore "github.com/ipfs/go-datastore"
 	ds "github.com/ipfs/go-datastore"
@@ -157,7 +157,7 @@ func addFileToBtfs(node *core.IpfsNode, data []byte, metadata string) (ipath.Pat
 	go func() {
 		defer close(output)
 		defer close(addDone)
-		_, err := adder.AddAllAndPin(file)
+		_, err := adder.AddAllAndPin(ctx, file)
 		if err != nil {
 			output <- err
 		}
@@ -232,10 +232,10 @@ func addDirectoryToBtfs(node *core.IpfsNode, file files.Node, metadata string, r
 		defer close(output)
 		defer close(addDone)
 		if !rs {
-			_, err = adder.AddAllAndPin(file)
+			_, err = adder.AddAllAndPin(ctx, file)
 
 		} else {
-			_, err = rsfileAdder.AddAllAndPin(file)
+			_, err = rsfileAdder.AddAllAndPin(ctx, file)
 		}
 		if err != nil {
 			output <- err

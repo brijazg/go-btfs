@@ -1,6 +1,7 @@
 package fsrepo
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -15,9 +16,10 @@ import (
 	"github.com/bittorrent/go-btfs/repo/common"
 	mfsr "github.com/bittorrent/go-btfs/repo/fsrepo/migrations"
 	dir "github.com/bittorrent/go-btfs/thirdparty/dir"
+	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 
-	config "github.com/TRON-US/go-btfs-config"
-	serialize "github.com/TRON-US/go-btfs-config/serialize"
+	config "github.com/bittorrent/go-btfs-config"
+	serialize "github.com/bittorrent/go-btfs-config/serialize"
 	ds "github.com/ipfs/go-datastore"
 	measure "github.com/ipfs/go-ds-measure"
 	filestore "github.com/ipfs/go-filestore"
@@ -37,19 +39,19 @@ var log = logging.Logger("fsrepo")
 // version number that we are currently expecting to see
 var RepoVersion = 10
 
-var migrationInstructions = `See https://github.com/ipfs/fs-repo-migrations/blob/master/run.md
-Sorry for the inconvenience. In the future, these will run automatically.`
+var migrationInstructions = `See https://github.com/bittorrent/go-btfs/releases
+Please manually upgrade the version that you need.`
 
 var programTooLowMessage = `Your programs version (%d) is lower than your repos (%d).
 Please update btfs to a version that supports the existing repo, or run
 a migration in reverse.
 
-See https://github.com/ipfs/fs-repo-migrations/blob/master/run.md for details.`
+See https://github.com/bittorrent/go-btfs/releases for details.`
 
 var (
-	ErrNoVersion     = errors.New("no version file found, please run 0-to-1 migration tool.\n" + migrationInstructions)
-	ErrOldRepo       = errors.New("btfs repo found in old '~/.go-btfs' location, please run migration tool.\n" + migrationInstructions)
-	ErrNeedMigration = errors.New("btfs repo needs migration")
+	ErrNoVersion     = errors.New("no version file found,\n" + migrationInstructions)
+	ErrOldRepo       = errors.New("btfs repo found in old '~/.go-btfs' location, please migration it.\n" + migrationInstructions)
+	ErrNeedMigration = errors.New("btfs repo needs migration,\n" + migrationInstructions)
 )
 
 type NoRepoError struct {
@@ -97,11 +99,12 @@ type FSRepo struct {
 	path string
 	// lockfile is the file system lock to prevent others from opening
 	// the same fsrepo path concurrently
-	lockfile io.Closer
-	config   *config.Config
-	ds       repo.Datastore
-	keystore keystore.Keystore
-	filemgr  *filestore.FileManager
+	lockfile              io.Closer
+	config                *config.Config
+	userResourceOverrides rcmgr.PartialLimitConfig
+	ds                    repo.Datastore
+	keystore              keystore.Keystore
+	filemgr               *filestore.FileManager
 }
 
 var _ repo.Repo = (*FSRepo)(nil)
@@ -142,20 +145,21 @@ func open(repoPath string) (repo.Repo, error) {
 	}()
 
 	// Check version, and error out if not matching
-	ver, err := mfsr.RepoPath(r.path).Version()
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, ErrNoVersion
-		}
-		return nil, err
-	}
-
-	if RepoVersion > ver {
-		return nil, ErrNeedMigration
-	} else if ver > RepoVersion {
-		// program version too low for existing repo
-		return nil, fmt.Errorf(programTooLowMessage, RepoVersion, ver)
-	}
+	// ver, err := mfsr.RepoPath(r.path).Version()
+	// fmt.Println("...3 checkInitialized ", ver, err)
+	// if err != nil {
+	//	if os.IsNotExist(err) {
+	//		return nil, ErrNoVersion
+	//	}
+	//	return nil, err
+	// }
+	//
+	// if RepoVersion > ver {
+	//	return nil, ErrNeedMigration
+	// } else if ver > RepoVersion {
+	//	// program version too low for existing repo
+	//	return nil, fmt.Errorf(programTooLowMessage, RepoVersion, ver)
+	// }
 
 	// check repo path, then check all constituent parts.
 	if err := dir.Writable(r.path); err != nil {
@@ -163,6 +167,10 @@ func open(repoPath string) (repo.Repo, error) {
 	}
 
 	if err := r.openConfig(); err != nil {
+		return nil, err
+	}
+
+	if err := r.openUserResourceOverrides(); err != nil {
 		return nil, err
 	}
 
@@ -515,13 +523,27 @@ func (r *FSRepo) FileManager() *filestore.FileManager {
 	return r.filemgr
 }
 
+func (r *FSRepo) BackUpConfigV2(suffix string) (string, error) {
+	fname := filepath.Join(r.path, fmt.Sprintf("%s.%s", config.DefaultConfigFile, suffix))
+	f, err := os.OpenFile(fname, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	if os.IsExist(err) {
+		return "", err
+	}
+	defer f.Close()
+	_, err = r.doBackUp(f)
+	return fname, err
+}
+
 func (r *FSRepo) BackupConfig(prefix string) (string, error) {
 	temp, err := ioutil.TempFile(r.path, "config-"+prefix)
 	if err != nil {
 		return "", err
 	}
 	defer temp.Close()
+	return r.doBackUp(temp)
+}
 
+func (r *FSRepo) doBackUp(dst io.Writer) (string, error) {
 	configFilename, err := config.Filename(r.path)
 	if err != nil {
 		return "", err
@@ -533,7 +555,7 @@ func (r *FSRepo) BackupConfig(prefix string) (string, error) {
 	}
 	defer orig.Close()
 
-	_, err = io.Copy(temp, orig)
+	_, err = io.Copy(dst, orig)
 	if err != nil {
 		return "", err
 	}
@@ -661,7 +683,8 @@ func (r *FSRepo) Datastore() repo.Datastore {
 
 // GetStorageUsage computes the storage space taken by the repo in bytes
 func (r *FSRepo) GetStorageUsage() (uint64, error) {
-	return ds.DiskUsage(r.Datastore())
+	ctx := context.Background()
+	return ds.DiskUsage(ctx, r.Datastore())
 }
 
 func (r *FSRepo) SwarmKey() ([]byte, error) {
@@ -683,6 +706,32 @@ func (r *FSRepo) SwarmKey() ([]byte, error) {
 	defer f.Close()
 
 	return ioutil.ReadAll(f)
+}
+
+// openUserResourceOverrides will remove all overrides if the file is not present.
+// It will error if the decoding fails.
+func (r *FSRepo) openUserResourceOverrides() error {
+	// This filepath is documented in docs/libp2p-resource-management.md and be kept in sync.
+	err := serialize.ReadConfigFile(filepath.Join(r.path, "libp2p-resource-limit-overrides.json"), &r.userResourceOverrides)
+	if errors.Is(err, serialize.ErrNotInitialized) {
+		err = nil
+	}
+	return err
+}
+
+func (r *FSRepo) UserResourceOverrides() (rcmgr.PartialLimitConfig, error) {
+	// It is not necessary to hold the package lock since the repo is in an
+	// opened state. The package lock is _not_ meant to ensure that the repo is
+	// thread-safe. The package lock is only meant to guard against removal and
+	// coordinate the lockfile. However, we provide thread-safety to keep
+	// things simple.
+	packageLock.Lock()
+	defer packageLock.Unlock()
+
+	if r.closed {
+		return rcmgr.PartialLimitConfig{}, errors.New("cannot access config, repo not open")
+	}
+	return r.userResourceOverrides, nil
 }
 
 var _ io.Closer = &FSRepo{}

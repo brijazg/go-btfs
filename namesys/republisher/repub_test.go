@@ -12,14 +12,14 @@ import (
 	"github.com/bittorrent/go-btfs/namesys"
 	. "github.com/bittorrent/go-btfs/namesys/republisher"
 
-	"github.com/TRON-US/go-btns"
-	pb "github.com/TRON-US/go-btns/pb"
+	"github.com/bittorrent/go-btns"
+	pb "github.com/bittorrent/go-btns/pb"
 
 	"github.com/gogo/protobuf/proto"
 	ds "github.com/ipfs/go-datastore"
 	"github.com/ipfs/go-path"
 	"github.com/jbenet/goprocess"
-	"github.com/libp2p/go-libp2p-core/peer"
+	"github.com/libp2p/go-libp2p/core/peer"
 	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
 )
 
@@ -30,7 +30,7 @@ func TestRepublish(t *testing.T) {
 	defer cancel()
 
 	// create network
-	mn := mocknet.New(ctx)
+	mn := mocknet.New()
 
 	var nodes []*core.IpfsNode
 	for i := 0; i < 10; i++ {
@@ -39,8 +39,10 @@ func TestRepublish(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		nd.Namesys = namesys.NewNameSystem(nd.Routing, nd.Repo.Datastore(), 0)
-
+		nd.Namesys, err = namesys.NewNameSystem(nd.Routing, namesys.WithDatastore(nd.Repo.Datastore()))
+		if err != nil {
+			t.Fatal(err)
+		}
 		nodes = append(nodes, nd)
 	}
 
@@ -64,7 +66,7 @@ func TestRepublish(t *testing.T) {
 	publisher := nodes[3]
 	p := path.FromString("/btfs/QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn") // does not need to be valid
 	rp := namesys.NewIpnsPublisher(publisher.Routing, publisher.Repo.Datastore())
-	name := "/btns/" + publisher.Identity.Pretty()
+	name := "/btns/" + publisher.Identity.String()
 
 	// Retry in case the record expires before we can fetch it. This can
 	// happen when running the test on a slow machine.
@@ -125,7 +127,7 @@ func TestLongEOLRepublish(t *testing.T) {
 	defer cancel()
 
 	// create network
-	mn := mocknet.New(ctx)
+	mn := mocknet.New()
 
 	var nodes []*core.IpfsNode
 	for i := 0; i < 10; i++ {
@@ -134,7 +136,10 @@ func TestLongEOLRepublish(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		nd.Namesys = namesys.NewNameSystem(nd.Routing, nd.Repo.Datastore(), 0)
+		nd.Namesys, err = namesys.NewNameSystem(nd.Routing, namesys.WithDatastore(nd.Repo.Datastore()))
+		if err != nil {
+			t.Fatal(err)
+		}
 
 		nodes = append(nodes, nd)
 	}
@@ -159,7 +164,7 @@ func TestLongEOLRepublish(t *testing.T) {
 	publisher := nodes[3]
 	p := path.FromString("/btfs/QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn") // does not need to be valid
 	rp := namesys.NewIpnsPublisher(publisher.Routing, publisher.Repo.Datastore())
-	name := "/btns/" + publisher.Identity.Pretty()
+	name := "/btns/" + publisher.Identity.String()
 
 	expiration := time.Now().Add(time.Hour)
 	err := rp.PublishWithEOL(ctx, publisher.PrivateKey, p, expiration)
@@ -207,7 +212,8 @@ func TestLongEOLRepublish(t *testing.T) {
 
 func getLastIPNSEntry(dstore ds.Datastore, id peer.ID) (*pb.IpnsEntry, error) {
 	// Look for it locally only
-	val, err := dstore.Get(namesys.IpnsDsKey(id))
+	ctx := context.Background()
+	val, err := dstore.Get(ctx, namesys.IpnsDsKey(id))
 	if err != nil {
 		return nil, err
 	}

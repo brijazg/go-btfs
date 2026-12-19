@@ -4,8 +4,9 @@ import (
 	"errors"
 
 	keystore "github.com/bittorrent/go-btfs/keystore"
+	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 
-	config "github.com/TRON-US/go-btfs-config"
+	config "github.com/bittorrent/go-btfs-config"
 	filestore "github.com/ipfs/go-filestore"
 	ma "github.com/multiformats/go-multiaddr"
 )
@@ -35,6 +36,10 @@ func (m *Mock) BackupConfig(prefix string) (string, error) {
 	return "", errTODO
 }
 
+func (m *Mock) BackUpConfigV2(suffix string) (string, error) {
+	return "", errTODO
+}
+
 func (m *Mock) SetConfigKey(key string, value interface{}) error {
 	return errTODO
 }
@@ -58,3 +63,7 @@ func (m *Mock) SwarmKey() ([]byte, error) {
 }
 
 func (m *Mock) FileManager() *filestore.FileManager { return m.F }
+
+func (m *Mock) UserResourceOverrides() (rcmgr.PartialLimitConfig, error) {
+	return rcmgr.PartialLimitConfig{}, nil
+}

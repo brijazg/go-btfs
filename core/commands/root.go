@@ -3,6 +3,7 @@ package commands
 import (
 	"errors"
 
+	"github.com/bittorrent/go-btfs/core/commands/bttc"
 	"github.com/bittorrent/go-btfs/core/commands/cheque"
 	cmdenv "github.com/bittorrent/go-btfs/core/commands/cmdenv"
 	dag "github.com/bittorrent/go-btfs/core/commands/dag"
@@ -10,9 +11,8 @@ import (
 	ocmd "github.com/bittorrent/go-btfs/core/commands/object"
 	settlement "github.com/bittorrent/go-btfs/core/commands/settlements"
 	"github.com/bittorrent/go-btfs/core/commands/storage"
-	"github.com/bittorrent/go-btfs/core/commands/storage/challenge"
+	"github.com/bittorrent/go-btfs/core/commands/storage/upload/proxy"
 	"github.com/bittorrent/go-btfs/core/commands/storage/upload/upload"
-	unixfs "github.com/bittorrent/go-btfs/core/commands/unixfs"
 	"github.com/bittorrent/go-btfs/core/commands/vault"
 
 	cmds "github.com/bittorrent/go-btfs-cmds"
@@ -55,24 +55,11 @@ DATA STRUCTURE COMMANDS
   dag           Interact with IPLD documents (experimental)
   metadata      Interact with metadata for BTFS files
 
-CHEQUE COMMANDS
-  cheque bttbalance <addr>              Get btt balance by addr.
-  cheque cash <peer-id>                 Cash a cheque by peerID.
-  cheque cashstatus <peer-id>           Get cash status by peerID.
-  cheque chaininfo                      Show current chain info.
-  cheque price                          Get btfs store price.
-  cheque receive <peer-id>              List cheque(s) received from peers.
-  cheque receive-history-list           Display the received cheques from peer.
-  cheque receive-history-peer <peer-id> Display the received cheques from peer.
-  cheque receive-total-count            send cheque(s) count
-  cheque receivelist <offset> <limit>   List cheque(s) received from peers.
-  cheque send <peer-id>                 List cheque send to peers.
-  cheque send-history-list              Display the send cheques from peer.
-  cheque send-history-peer <peer-id>    Display the send cheques from peer.
-  cheque send-total-count               send cheque(s) count
-  cheque sendlist                       List cheque(s) send to peers.
-  vault                                 Interact with vault services on BTFS
-  settlement                            Show cheque settlement info
+ASSETS COMMANDS
+  bttc          BTTC service related commands, e.g. swap between BTT and WBTT
+  vault         Vault service reladted commands, e.g. deposit WBTT to your vault
+  cheque        Cheque service related commands, e.g. list cheques you have received
+  settlement    Show cheque settlement info
 
 ADVANCED COMMANDS
   daemon        Start a long-running daemon process
@@ -173,8 +160,6 @@ var rootSubcommands = map[string]*cmds.Command{
 	"refs":       RefsCmd,
 	"resolve":    ResolveCmd,
 	"swarm":      SwarmCmd,
-	"tar":        TarCmd,
-	"file":       unixfs.UnixFSCmd,
 	"urlstore":   urlStoreCmd,
 	"version":    VersionCmd,
 	"shutdown":   daemonShutdownCmd,
@@ -183,11 +168,23 @@ var rootSubcommands = map[string]*cmds.Command{
 	"rm":         RmCmd,
 	"storage":    storage.StorageCmd,
 	"metadata":   MetadataCmd,
-	"guard":      GuardCmd,
 	"cheque":     cheque.ChequeCmd,
 	"vault":      vault.VaultCmd,
+	"bttc":       bttc.BttcCmd,
 	"settlement": settlement.SettlementCmd,
-	//"update":    ExternalBinary(),
+	// "update":    ExternalBinary(),
+	"network":        NetworkCmd,
+	"statuscontract": StatusContractCmd,
+	"bittorrent":     bittorrentCmd,
+	"multibase":      MbaseCmd,
+	"backup":         BackupCmd,
+	"recovery":       RecoveryCmd,
+	"accesskey":      AccessKeyCmd,
+	"encrypt":        encryptCmd,
+	"decrypt":        decryptCmd,
+	"dashboard":      dashboardCmd,
+	"cidstore":       CidStoreCmd,
+	"stake":          StakeCmd,
 }
 
 // RootRO is the readonly version of Root
@@ -204,7 +201,7 @@ var VersionROCmd = &cmds.Command{}
 var rootROSubcommands = map[string]*cmds.Command{
 	"commands": CommandsDaemonROCmd,
 	"cat":      CatCmd,
-	"block": &cmds.Command{
+	"block": {
 		Subcommands: map[string]*cmds.Command{
 			"stat": blockStatCmd,
 			"get":  blockGetCmd,
@@ -240,32 +237,35 @@ var rootROSubcommands = map[string]*cmds.Command{
 var RootRemote = &cmds.Command{}
 
 var rootRemoteSubcommands = map[string]*cmds.Command{
-	"storage": &cmds.Command{
+	"storage": {
 		Subcommands: map[string]*cmds.Command{
-			"challenge": &cmds.Command{
+			// "challenge": {
+			// 	Subcommands: map[string]*cmds.Command{
+			// 		"response": challenge.StorageChallengeResponseCmd,
+			// 	},
+			// },
+			"upload": {
 				Subcommands: map[string]*cmds.Command{
-					"response": challenge.StorageChallengeResponseCmd,
+					"init":          upload.StorageUploadInitCmd,
+					"supporttokens": upload.StorageUploadSupportTokensCmd,
+					"recvcontract":  upload.StorageUploadRecvContractCmd,
+					"cheque":        upload.StorageUploadChequeCmd,
+					"proxy":         proxy.StorageUploadProxyCmd,
 				},
 			},
-			"upload": &cmds.Command{
+			"dcrepair": {
 				Subcommands: map[string]*cmds.Command{
-					"init":         upload.StorageUploadInitCmd,
-					"recvcontract": upload.StorageUploadRecvContractCmd,
-					"cheque":       upload.StorageUploadChequeCmd,
-				},
-			},
-			"dcrepair": &cmds.Command{
-				Subcommands: map[string]*cmds.Command{
-					"response": upload.HostRepairResponseCmd,
+					// "response": upload.HostRepairResponseCmd,
 				},
 			},
 		},
 	},
-	"p2p": &cmds.Command{
+	"p2p": {
 		Subcommands: map[string]*cmds.Command{
 			"handshake": P2phandshakeCmd,
 		},
 	},
+	"decryption": CatCmd,
 }
 
 func init() {

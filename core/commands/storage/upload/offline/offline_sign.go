@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/bittorrent/go-btfs/utils"
+
 	"github.com/bittorrent/go-btfs/core/commands/storage/helper"
 	uh "github.com/bittorrent/go-btfs/core/commands/storage/upload/helper"
 	"github.com/bittorrent/go-btfs/core/commands/storage/upload/sessions"
@@ -30,6 +32,11 @@ to the upload session.`,
 		cmds.StringArg("signed", true, false, "signed json data."),
 	},
 	Run: func(req *cmds.Request, res cmds.ResponseEmitter, env cmds.Environment) error {
+		err := utils.CheckSimpleMode(env)
+		if err != nil {
+			return err
+		}
+
 		ssId := req.Arguments[0]
 		ctxParams, err := uh.ExtractContextParams(req, env)
 		if err != nil {
@@ -43,7 +50,7 @@ to the upload session.`,
 		if err != nil {
 			return err
 		}
-		status, err := rss.Status()
+		status, err := rss.GetRenterSessionStatus()
 		if err != nil {
 			return err
 		}
@@ -60,7 +67,7 @@ to the upload session.`,
 			cm = uh.BalanceChanMaps
 		//case sessions.RssSubmitBalanceReqSignedStatus:
 		//	cm = uh.SignedChannelCommitChanMaps
-		case sessions.RssGuardStatus:
+		case sessions.RssContractStatus:
 			cm = uh.FileMetaChanMaps
 		case sessions.RssGuardFileMetaSignedStatus:
 			cm = uh.QuestionsChanMaps

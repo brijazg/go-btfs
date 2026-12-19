@@ -1,40 +1,44 @@
 package sessions
 
 import (
+	"context"
 	"strings"
 
-	"github.com/tron-us/protobuf/proto"
+	"github.com/bittorrent/protobuf/proto"
 
 	ds "github.com/ipfs/go-datastore"
 	"github.com/ipfs/go-datastore/query"
 )
 
 func Batch(d ds.Datastore, keys []string, vals []proto.Message) error {
+	ctx := context.TODO()
 	batch := ds.NewBasicBatch(d)
 	for i, k := range keys {
 		if vals[i] == nil {
-			batch.Delete(ds.NewKey(k))
+			batch.Delete(ctx, ds.NewKey(k))
 			continue
 		}
 		bytes, err := proto.Marshal(vals[i])
 		if err != nil {
 			return err
 		}
-		batch.Put(ds.NewKey(k), bytes)
+		batch.Put(ctx, ds.NewKey(k), bytes)
 	}
-	return batch.Commit()
+	return batch.Commit(ctx)
 }
 
 func Save(d ds.Datastore, key string, val proto.Message) error {
+	ctx := context.TODO()
 	bytes, err := proto.Marshal(val)
 	if err != nil {
 		return err
 	}
-	return d.Put(ds.NewKey(key), bytes)
+	return d.Put(ctx, ds.NewKey(key), bytes)
 }
 
 func Get(d ds.Datastore, key string, m proto.Message) error {
-	bytes, err := d.Get(ds.NewKey(key))
+	ctx := context.TODO()
+	bytes, err := d.Get(ctx, ds.NewKey(key))
 	if err != nil {
 		return err
 	}
@@ -42,12 +46,14 @@ func Get(d ds.Datastore, key string, m proto.Message) error {
 }
 
 func Remove(d ds.Datastore, key string) error {
-	return d.Delete(ds.NewKey(key))
+	ctx := context.TODO()
+	return d.Delete(ctx, ds.NewKey(key))
 }
 
 func List(d ds.Datastore, prefix string, substrInKey ...string) ([][]byte, error) {
 	vs := make([][]byte, 0)
-	results, err := d.Query(query.Query{
+	ctx := context.TODO()
+	results, err := d.Query(ctx, query.Query{
 		Prefix:  prefix,
 		Filters: []query.Filter{},
 	})
@@ -69,7 +75,8 @@ func List(d ds.Datastore, prefix string, substrInKey ...string) ([][]byte, error
 
 func ListKeys(d ds.Datastore, prefix string, substrInKey ...string) ([]string, error) {
 	ks := make([]string, 0)
-	results, err := d.Query(query.Query{
+	ctx := context.TODO()
+	results, err := d.Query(ctx, query.Query{
 		Prefix:   prefix,
 		Filters:  []query.Filter{},
 		KeysOnly: true,
@@ -87,4 +94,31 @@ func ListKeys(d ds.Datastore, prefix string, substrInKey ...string) ([]string, e
 		}
 	}
 	return ks, nil
+}
+
+func ListWithKeys(d ds.Datastore, prefix string, substrInKey ...string) ([][]byte, []string, error) {
+	results, err := d.Query(context.Background(), query.Query{
+		Prefix:   prefix,
+		Filters:  []query.Filter{},
+		KeysOnly: false,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	vs := make([][]byte, 0)
+	ks := make([]string, 0)
+	for v := range results.Next() {
+		contains := true
+		for _, substr := range substrInKey {
+			contains = contains && strings.Contains(v.Key, substr)
+		}
+		if contains {
+			value := v.Value
+			key := v.Key
+			vs = append(vs, value)
+			ks = append(ks, key)
+		}
+	}
+
+	return vs, ks, nil
 }

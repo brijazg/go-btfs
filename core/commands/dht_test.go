@@ -5,8 +5,8 @@ import (
 
 	"github.com/bittorrent/go-btfs/namesys"
 
-	ipns "github.com/TRON-US/go-btns"
-	"github.com/libp2p/go-libp2p-core/test"
+	ipns "github.com/bittorrent/go-btns"
+	"github.com/libp2p/go-libp2p/core/test"
 )
 
 func TestKeyTranslation(t *testing.T) {
@@ -14,12 +14,12 @@ func TestKeyTranslation(t *testing.T) {
 	pkname := namesys.PkKeyForID(pid)
 	ipnsname := ipns.RecordKey(pid)
 
-	pkk, err := escapeDhtKey("/pk/" + pid.Pretty())
+	pkk, err := escapeDhtKey("/pk/" + pid.String())
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	ipnsk, err := escapeDhtKey("/btns/" + pid.Pretty())
+	ipnsk, err := escapeDhtKey("/btns/" + pid.String())
 	if err != nil {
 		t.Fatal(err)
 	}

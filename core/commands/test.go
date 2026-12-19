@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/bittorrent/go-btfs/chain/tokencfg"
 	"io"
 	"math/big"
 	"time"
 
 	cmds "github.com/bittorrent/go-btfs-cmds"
+	hubpb "github.com/bittorrent/go-btfs-common/protos/hub"
 	"github.com/bittorrent/go-btfs/chain"
 	"github.com/bittorrent/go-btfs/core/commands/cmdenv"
 	"github.com/bittorrent/go-btfs/core/commands/storage/upload/helper"
@@ -17,10 +19,9 @@ import (
 	"github.com/bittorrent/go-btfs/core/hub"
 	"github.com/bittorrent/go-btfs/settlement/swap/swapprotocol"
 	"github.com/bittorrent/go-btfs/settlement/swap/swapprotocol/pb"
-	hubpb "github.com/tron-us/go-btfs-common/protos/hub"
 
 	"github.com/ethereum/go-ethereum/common"
-	peerInfo "github.com/libp2p/go-libp2p-core/peer"
+	peerInfo "github.com/libp2p/go-libp2p/core/peer"
 )
 
 type TestOutput struct {
@@ -74,7 +75,14 @@ var testHostsCmd = &cmds.Command{
 		if err != nil {
 			return err
 		}
-		fmt.Println("get hosts: ", nodes)
+
+		fmt.Println("len(nodes) = ", len(nodes))
+		for i := range nodes {
+			fmt.Printf("nodes[%d] = %+v", i, nodes[i])
+			if i >= 5 {
+				break
+			}
+		}
 
 		return cmds.EmitOnce(res, &TestOutput{"get hosts ok"})
 	},
@@ -109,7 +117,6 @@ func getHosts(req *cmds.Request, env cmds.Environment) ([]*hubpb.Host, error) {
 	if err != nil {
 		return nil, err
 	}
-
 	return nodes, nil
 }
 
@@ -132,7 +139,7 @@ var testChequeCmd = &cmds.Command{
 
 		toPeer := "16Uiu2HAmQ4VAZdAmXJKapZYAib2BZpsSkVQfTwowCYvSqbEyuTnQ"
 		//toPeer := nodes[0].NodeId
-		chain.SettleObject.SwapService.Settle(toPeer, big.NewInt(10), "")
+		chain.SettleObject.SwapService.Settle(toPeer, big.NewInt(10), "", tokencfg.GetWbttToken())
 
 		return cmds.EmitOnce(res, &TestOutput{"send cheque ok"})
 	},
@@ -164,7 +171,7 @@ var testP2pShakeCmd = &cmds.Command{
 		peer := "16Uiu2HAm5TZ8547Xzbqoynt4cXGg6mjkCGoLBWnNxSXcoW7eTBdW"
 		//peer := nodes[0].NodeId
 
-		peerhostPid, err := peerInfo.IDB58Decode(peer)
+		peerhostPid, err := peerInfo.Decode(peer)
 		if err != nil {
 			log.Infof("peer.IDB58Decode(peer:%s) error: %s", peer, err)
 			return err

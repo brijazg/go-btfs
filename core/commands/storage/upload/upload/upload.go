@@ -2,19 +2,29 @@ package upload
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/bittorrent/go-btfs/chain/tokencfg"
+	"github.com/bittorrent/go-btfs/core/commands/storage/upload/renewal"
+	"github.com/bittorrent/go-btfs/utils"
+	coreiface "github.com/bittorrent/interface-go-btfs-core"
+
 	"github.com/bittorrent/go-btfs/settlement/swap/swapprotocol"
 
 	"github.com/bittorrent/go-btfs/chain"
+	"github.com/bittorrent/go-btfs/core/commands/cmdenv"
 	"github.com/bittorrent/go-btfs/core/commands/storage/hosts"
 	"github.com/bittorrent/go-btfs/core/commands/storage/upload/helper"
 	"github.com/bittorrent/go-btfs/core/commands/storage/upload/offline"
+	"github.com/bittorrent/go-btfs/core/commands/storage/upload/proxy"
 	"github.com/bittorrent/go-btfs/core/commands/storage/upload/sessions"
+	"github.com/bittorrent/go-btfs/core/corehttp/remote"
 	renterpb "github.com/bittorrent/go-btfs/protos/renter"
 
 	cmds "github.com/bittorrent/go-btfs-cmds"
@@ -22,7 +32,7 @@ import (
 	"github.com/cenkalti/backoff/v4"
 	"github.com/google/uuid"
 	logging "github.com/ipfs/go-log"
-	"github.com/libp2p/go-libp2p-core/peer"
+	"github.com/libp2p/go-libp2p/core/peer"
 	cmap "github.com/orcaman/concurrent-map"
 )
 
@@ -40,6 +50,10 @@ const (
 
 	uploadPriceOptionName   = "price"
 	storageLengthOptionName = "storage-length"
+	storageProxyOptionName  = "proxy"
+
+	autoRenewOptionName         = "autorenew"
+	autoRenewDurationOptionName = "autorenew-duration"
 )
 
 var (
@@ -51,7 +65,7 @@ var StorageUploadCmd = &cmds.Command{
 	Helptext: cmds.HelpText{
 		Tagline: "Store files on BTFS network nodes through BTT payment.",
 		ShortDescription: `
-By default, BTFS selects hosts based on overall score according to the current client's environment.
+By default, BTFS selects SP based on overall score according to the current client's environment.
 To upload a file, <file-hash> must refer to a reed-solomon encoded file.
 
 To create a reed-solomon encoded file from a normal file:
@@ -79,14 +93,17 @@ Use status command to check for completion:
 	},
 	Subcommands: map[string]*cmds.Command{
 		"init":              StorageUploadInitCmd,
+		"supporttokens":     StorageUploadSupportTokensCmd,
 		"cheque":            StorageUploadChequeCmd,
 		"recvcontract":      StorageUploadRecvContractCmd,
 		"status":            StorageUploadStatusCmd,
 		"repair":            StorageUploadRepairCmd,
+		"renew":             renewal.StorageRenewCmd,
 		"getcontractbatch":  offline.StorageUploadGetContractBatchCmd,
 		"signcontractbatch": offline.StorageUploadSignContractBatchCmd,
 		"getunsigned":       offline.StorageUploadGetUnsignedCmd,
 		"sign":              offline.StorageUploadSignCmd,
+		"proxy":             proxy.StorageUploadProxyCmd,
 	},
 	Arguments: []cmds.Argument{
 		cmds.StringArg("file-hash", true, false, "Hash of file to upload."),
@@ -104,9 +121,27 @@ Use status command to check for completion:
 		cmds.BoolOption(customizedPayoutOptionName, "Enable file storage customized payout schedule.").WithDefault(false),
 		cmds.IntOption(customizedPayoutPeriodOptionName, "Period of customized payout schedule.").WithDefault(1),
 		cmds.IntOption(copyName, "copy num of file hash.").WithDefault(0),
+		cmds.StringOption(tokencfg.TokenTypeName, "tk", "file storage with token type,default WBTT, other TRX/USDD/USDT.").WithDefault("WBTT"),
+		// proxy
+		cmds.StringOption(storageProxyOptionName, "pro", "User proxy to upload file to Storage Provider"),
+		cmds.BoolOption(autoRenewOptionName, "Enable automatic renewal before expiration.").WithDefault(false),
+		cmds.IntOption(autoRenewDurationOptionName, "Duration for automatic renewal in days.").WithDefault(30),
 	},
 	RunTimeout: 15 * time.Minute,
 	Run: func(req *cmds.Request, res cmds.ResponseEmitter, env cmds.Environment) error {
+		nd, err := cmdenv.GetNode(env)
+		if err != nil {
+			return err
+		}
+
+		if !nd.IsOnline {
+			return coreiface.ErrOffline
+		}
+		err = utils.CheckSimpleMode(env)
+		if err != nil {
+			return err
+		}
+
 		swapprotocol.Req = req
 		swapprotocol.Env = env
 
@@ -115,13 +150,38 @@ Use status command to check for completion:
 		if err != nil {
 			return err
 		}
+
+		if req.Options[storageProxyOptionName] != nil && req.Options[storageProxyOptionName] != ctxParams.N.Identity.String() {
+			proxyNodeId := req.Options[storageProxyOptionName].(string)
+			pId, err := peer.Decode(proxyNodeId)
+			if err != nil {
+				fmt.Println("invalid peer id:", err)
+				return err
+			}
+			resp, err := remote.P2PCall(ctxParams.Ctx, ctxParams.N, ctxParams.Api, pId, "/storage/upload/proxy", req.Arguments[0])
+			if err != nil {
+				return err
+			}
+			r := make(map[string]interface{})
+			err = json.Unmarshal(resp, &r)
+			if err != nil {
+				return err
+			}
+			for k, v := range r {
+				fmt.Printf("%s: %v\n", k, v)
+			}
+			return nil
+		}
+
+		// use proxy to upload file not itself
+
 		renterId := ctxParams.N.Identity
 		offlineSigning := false
 		if len(req.Arguments) > 1 {
 			if len(req.Arguments) < 4 {
 				return fmt.Errorf("not enough arguments, expect: %v, actual:%v", 4, len(req.Arguments))
 			}
-			renterId, err = peer.IDB58Decode(req.Arguments[1])
+			renterId, err = peer.Decode(req.Arguments[1])
 			if err != nil {
 				return err
 			}
@@ -141,8 +201,17 @@ Use status command to check for completion:
 		var fileSize int64
 		var shardSize int64
 
+		// token: parse token argument
+		tokenStr := req.Options[tokencfg.TokenTypeName].(string)
+		token, bl := tokencfg.MpTokenAddr[tokenStr]
+		if !bl {
+			return errors.New("your input token is none. ")
+		}
+		fmt.Println("token =", token, tokenStr)
+
 		fileHash := req.Arguments[0]
 		shardHashes, fileSize, shardSize, err = helper.GetShardHashes(ctxParams, fileHash)
+
 		if len(shardHashes) == 0 && fileSize == -1 && shardSize == -1 &&
 			strings.HasPrefix(err.Error(), "invalid hash: file must be reed-solomon encoded") {
 			if copyNum, ok := req.Options[copyName].(int); ok {
@@ -154,22 +223,35 @@ Use status command to check for completion:
 		if err != nil {
 			return err
 		}
-
 		_, storageLength, err := helper.GetPriceAndMinStorageLength(ctxParams)
 		if err != nil {
 			return err
 		}
-		//this is old price [Compatible with older versions]
-		priceObj, err := chain.SettleObject.OracleService.CurrentPrice()
+
+		// token: get new price
+		priceObj, err := chain.SettleObject.OracleService.CurrentPrice(token)
 		if err != nil {
 			return err
 		}
 		price := priceObj.Int64()
-
-		if !ctxParams.Cfg.Experimental.HostsSyncEnabled {
-			_ = SyncHosts(ctxParams)
+		// token: get new rate
+		rate, err := chain.SettleObject.OracleService.CurrentRate(token)
+		if err != nil {
+			return err
 		}
-		hp := helper.GetHostsProvider(ctxParams, make([]string, 0))
+		totalPay, err := helper.TotalPay(shardSize, price, storageLength, rate)
+		if err != nil {
+			fmt.Println(err.Error())
+			return err
+		}
+
+		// sync sps from hub.
+		if !ctxParams.Cfg.Experimental.HostsSyncEnabled {
+			_ = SyncSPs(ctxParams)
+		}
+
+		sp := helper.GetSPsProvider(ctxParams, make([]string, 0))
+
 		if mode, ok := req.Options[hostSelectModeOptionName].(string); ok {
 			var hostIDs []string
 			if mode == "custom" {
@@ -179,13 +261,16 @@ Use status command to check for completion:
 				if len(hostIDs) != len(shardHashes) {
 					return fmt.Errorf("custom mode hosts length must match shard hashes length")
 				}
-				hp = helper.GetCustomizedHostsProvider(ctxParams, hostIDs)
+				sp = helper.GetCustomizedSPProvider(ctxParams, hostIDs)
 			}
 		}
-		rss, err := sessions.GetRenterSession(ctxParams, ssId, fileHash, shardHashes)
+
+		rss, err := sessions.GetUserSessionWithToken(ctxParams, ssId, fileHash, shardHashes, token)
 		if err != nil {
 			return err
 		}
+
+		// v4.0 TODO offlineSignature
 		if offlineSigning {
 			offNonceTimestamp, err := strconv.ParseUint(req.Arguments[2], 10, 64)
 			if err != nil {
@@ -200,11 +285,35 @@ Use status command to check for completion:
 				return err
 			}
 		}
+
 		shardIndexes := make([]int, 0)
-		for i, _ := range rss.ShardHashes {
+		for i := range rss.ShardHashes {
 			shardIndexes = append(shardIndexes, i)
 		}
-		UploadShard(rss, hp, price, shardSize, storageLength, offlineSigning, renterId, fileSize, shardIndexes, nil)
+
+		// Check for auto-renewal option
+		autoRenew, _ := req.Options[autoRenewOptionName].(bool)
+		// autoRenewDuration, _ := req.Options["autorenew-duration"].(int)
+
+		err = UploadShard(&ShardUploadContext{
+			Rss:            rss,
+			HostsProvider:  sp,
+			Price:          price,
+			Token:          token,
+			ShardSize:      shardSize,
+			StorageLength:  storageLength,
+			OfflineSigning: offlineSigning,
+			RenterId:       renterId,
+			FileSize:       fileSize,
+			ShardIndexes:   shardIndexes,
+			RepairParams:   nil,
+			AutoRenewal:    autoRenew,
+			TotalPay:       new(big.Int).Mul(big.NewInt(totalPay), rate),
+		})
+		if err != nil {
+			return err
+		}
+
 		seRes := &Res{
 			ID: ssId,
 		}
@@ -213,7 +322,7 @@ Use status command to check for completion:
 	Type: Res{},
 }
 
-func SyncHosts(ctxParams *helper.ContextParams) error {
+func SyncSPs(ctxParams *helper.ContextParams) error {
 	cfg, err := ctxParams.N.Repo.Config()
 	if err != nil {
 		log.Errorf("Failed to get configuration %s", err)
@@ -221,8 +330,10 @@ func SyncHosts(ctxParams *helper.ContextParams) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	// TODO check if ok
 	m := cfg.Experimental.HostsSyncMode
-	_, err = hosts.SyncHosts(ctx, ctxParams.N, m)
+	m = strings.ToUpper("sp")
+	_, err = hosts.SyncSPs(ctx, ctxParams.N, m, cfg)
 	return err
 }
 

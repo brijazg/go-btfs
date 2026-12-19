@@ -5,14 +5,19 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"strings"
 	"time"
+
+	"github.com/bittorrent/go-btfs/chain/tokencfg"
 
 	"github.com/bittorrent/go-btfs/accounting"
 	"github.com/bittorrent/go-btfs/chain/config"
 	"github.com/bittorrent/go-btfs/settlement"
 	"github.com/bittorrent/go-btfs/settlement/swap"
+	"github.com/bittorrent/go-btfs/settlement/swap/bttc"
+	"github.com/bittorrent/go-btfs/settlement/swap/erc20"
 	"github.com/bittorrent/go-btfs/settlement/swap/priceoracle"
 	"github.com/bittorrent/go-btfs/settlement/swap/swapprotocol"
 	"github.com/bittorrent/go-btfs/settlement/swap/vault"
@@ -30,6 +35,8 @@ var (
 	log          = logging.Logger("chain")
 	ChainObject  ChainInfo
 	SettleObject SettleInfo
+
+	StateStore storage.StateStorer
 )
 
 const (
@@ -49,12 +56,14 @@ type ChainInfo struct {
 }
 
 type SettleInfo struct {
-	Factory        vault.Factory
-	VaultService   vault.Service
-	ChequeStore    vault.ChequeStore
-	CashoutService vault.CashoutService
-	SwapService    *swap.Service
-	OracleService  priceoracle.Service
+	Factory         vault.Factory
+	VaultService    vault.Service
+	ChequeStore     vault.ChequeStore
+	CashoutService  vault.CashoutService
+	SwapService     *swap.Service
+	OracleService   priceoracle.Service
+	BttcService     bttc.Service
+	FileMetaService vault.FileMeta
 }
 
 // InitChain will initialize the Ethereum backend at the given endpoint and
@@ -66,17 +75,45 @@ func InitChain(
 	pollingInterval time.Duration,
 	chainID int64,
 	peerid string,
+	chainconfig *config.ChainConfig,
 ) (*ChainInfo, error) {
+	StateStore = stateStore
+	var backend *ethclient.Client
+	var err error
+	if len(chainconfig.MultiEndpoint) > 0 {
+		var backendChan chan *ethclient.Client = make(chan *ethclient.Client, len(chainconfig.MultiEndpoint))
+		for _, endpoint := range chainconfig.MultiEndpoint {
+			go func(e string) {
+				b, err := ethclient.Dial(e)
+				if err != nil {
+					return
+				}
+				_, err = b.BlockNumber(context.Background())
+				if err != nil {
+					return
+				}
+				backendChan <- b
+			}(endpoint)
+		}
+		select {
+		case backend = <-backendChan:
+		case <-time.After(time.Second * 60):
+			return nil, errors.New("could not connect all rpc configuration after 1 min, please try again or check your network")
+		}
+	} else {
+		backend, err = ethclient.Dial(chainconfig.Endpoint)
+		if err != nil {
+			return nil, fmt.Errorf("dial eth client: %w", err)
+		}
+		_, err = backend.BlockNumber(context.Background())
+		if err != nil {
+			errMsg := "Could not connect to blockchain rpc, please check your network connection"
+			if err == io.EOF {
+				return nil, errors.New(errMsg)
 
-	chainconfig, _ := config.GetChainConfig(chainID)
-	backend, err := ethclient.Dial(chainconfig.Endpoint)
-	if err != nil {
-		return nil, fmt.Errorf("dial eth client: %w", err)
-	}
-
-	if err != nil {
-		log.Infof("could not connect to backend at %v. In a swap-enabled network a working blockchain node (for goerli network in production) is required. Check your node or specify another node using --swap-endpoint.", chainconfig.Endpoint)
-		return nil, fmt.Errorf("get chain id: %w", err)
+			}
+			return nil, fmt.Errorf("%s.%w", errMsg, err)
+		}
 	}
 
 	overlayEthAddress, err := signer.EthereumAddress()
@@ -112,14 +149,31 @@ func InitSettlement(
 	deployGasPrice string,
 	chainID int64,
 ) (*SettleInfo, error) {
-	//InitVaultFactory
-	factory, err := initVaultFactory(chaininfo.Backend, chaininfo.ChainID, chaininfo.TransactionService, chaininfo.Chainconfig.CurrentFactory.String())
+	// InitVaultFactory
+	factory, err := initVaultFactory(chaininfo.Backend, chaininfo.ChainID, chaininfo.TransactionService,
+		chaininfo.Chainconfig.CurrentFactory.String())
 
 	if err != nil {
 		return nil, errors.New("init vault factory error")
 	}
 
-	//initChequeStoreCashout
+	// init wbtt service
+	erc20Address, err := factory.ERC20Address(ctx)
+	if err != nil {
+		return nil, err
+	}
+	erc20Service := erc20.New(chaininfo.Backend, chaininfo.TransactionService, erc20Address)
+
+	// muti tokens
+	mpErc20Service := make(map[string]erc20.Service)
+	for k, tokenAddr := range tokencfg.MpTokenAddr {
+		mpErc20Service[k] = erc20.New(chaininfo.Backend, chaininfo.TransactionService, tokenAddr)
+	}
+
+	// init bttc service
+	bttcService := bttc.New(chaininfo.TransactionService, erc20Service, mpErc20Service)
+
+	// initChequeStoreCashout
 	chequeStore, cashoutService := initChequeStoreCashout(
 		stateStore,
 		chaininfo.Backend,
@@ -129,14 +183,14 @@ func InitSettlement(
 		chaininfo.TransactionService,
 	)
 
-	//new accounting
+	// new accounting
 	accounting, err := accounting.NewAccounting(stateStore)
 
 	if err != nil {
 		return nil, errors.New("new accounting service error")
 	}
 
-	//InitVaultService
+	// InitVaultService
 	vaultService, err := initVaultService(
 		ctx,
 		stateStore,
@@ -150,13 +204,15 @@ func InitSettlement(
 		factory,
 		deployGasPrice,
 		chequeStore,
+		erc20Service,
+		mpErc20Service,
 	)
 
 	if err != nil {
 		return nil, fmt.Errorf("init vault service: %w", err)
 	}
 
-	//InitSwap
+	// InitSwap
 	swapService, priceOracleService, err := initSwap(
 		stateStore,
 		chaininfo.OverlayAddress,
@@ -170,21 +226,43 @@ func InitSettlement(
 	)
 
 	if err != nil {
-		return nil, errors.New("init swap service error")
+		return nil, errors.New("init swap service error , " + err.Error())
 	}
 
 	accounting.SetPayFunc(swapService.Pay)
 
+	fileMeta, err := initFileMeta(chaininfo.Backend, chaininfo.Signer, chainID, chaininfo.Chainconfig.FileContractMetaAddress.String())
+	if err != nil {
+		return nil, fmt.Errorf("init file meta service error: %v", err)
+	}
+
 	SettleObject = SettleInfo{
-		Factory:        factory,
-		VaultService:   vaultService,
-		ChequeStore:    chequeStore,
-		CashoutService: cashoutService,
-		SwapService:    swapService,
-		OracleService:  priceOracleService,
+		Factory:         factory,
+		VaultService:    vaultService,
+		ChequeStore:     chequeStore,
+		CashoutService:  cashoutService,
+		SwapService:     swapService,
+		OracleService:   priceOracleService,
+		BttcService:     bttcService,
+		FileMetaService: fileMeta,
 	}
 
 	return &SettleObject, nil
+}
+
+func initFileMeta(
+	backend transaction.Backend,
+	singer crypto.Signer,
+	chainId int64,
+	fileMeatAddress string) (vault.FileMeta, error) {
+
+	if fileMeatAddress == "" {
+		return nil, errors.New("none factory address for chain id")
+	} else if !common.IsHexAddress(fileMeatAddress) {
+		return nil, errors.New("malformed factory address")
+	}
+
+	return vault.NewFileMetaService(common.HexToAddress(fileMeatAddress), backend, singer, big.NewInt(chainId)), nil
 }
 
 // InitVaultFactory will initialize the vault factory with the given
@@ -197,15 +275,9 @@ func initVaultFactory(
 ) (vault.Factory, error) {
 	var currentFactory common.Address
 
-	chainCfg, found := config.GetChainConfig(chainID)
-
-	foundFactory := chainCfg.CurrentFactory
 	if factoryAddress == "" {
-		if !found {
-			return nil, fmt.Errorf("no known factory address for this network (chain id: %d)", chainID)
-		}
-		currentFactory = foundFactory
-		log.Infof("using default factory address for chain id %d: %x", chainID, currentFactory)
+		log.Infof("none factory address for chain id %d: %x", chainID, currentFactory)
+		return nil, errors.New("none factory address for chain id")
 	} else if !common.IsHexAddress(factoryAddress) {
 		return nil, errors.New("malformed factory address")
 	} else {
@@ -235,6 +307,8 @@ func initVaultService(
 	vaultFactory vault.Factory,
 	deployGasPrice string,
 	chequeStore vault.ChequeStore,
+	erc20Service erc20.Service,
+	mpErc20Service map[string]erc20.Service,
 ) (vault.Service, error) {
 	chequeSigner := vault.NewChequeSigner(signer, chainID)
 
@@ -258,6 +332,8 @@ func initVaultService(
 		overlayEthAddress,
 		chequeSigner,
 		chequeStore,
+		erc20Service,
+		mpErc20Service,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("vault init: %w", err)
@@ -308,16 +384,16 @@ func initSwap(
 
 	var currentPriceOracleAddress common.Address
 	if priceOracleAddress == "" {
-		chainCfg, found := config.GetChainConfig(chainID)
-		currentPriceOracleAddress = chainCfg.PriceOracleAddress
-		if !found {
-			return nil, nil, errors.New("no known price oracle address for this network")
-		}
+		return nil, nil, errors.New("no known price oracle address for this network")
 	} else {
 		currentPriceOracleAddress = common.HexToAddress(priceOracleAddress)
 	}
 
 	priceOracle := priceoracle.New(currentPriceOracleAddress, transactionService)
+	_, err := priceOracle.CheckNewPrice(tokencfg.GetWbttToken()) // CheckNewPrice when node starts
+	if err != nil {
+		return nil, nil, errors.New("CheckNewPrice error, it may happens when contract call failed if bttc chain rpc is down, please try again")
+	}
 
 	swapProtocol := swapprotocol.New(overlayEthAddress, priceOracle)
 	swapAddressBook := swap.NewAddressbook(stateStore)

@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	_ "expvar"
 	"fmt"
 	"io/ioutil"
+	"math/rand"
 	"net"
 	"net/http"
 	_ "net/http/pprof"
@@ -19,13 +21,21 @@ import (
 	"sync"
 	"time"
 
-	config "github.com/TRON-US/go-btfs-config"
-	cserial "github.com/TRON-US/go-btfs-config/serialize"
+	"github.com/bittorrent/go-btfs/s3"
+	"github.com/bittorrent/go-btfs/s3/api/services/accesskey"
+
+	"github.com/bittorrent/go-btfs/chain/tokencfg"
+
+	"github.com/bittorrent/go-btfs/guide"
+
 	version "github.com/bittorrent/go-btfs"
 	cmds "github.com/bittorrent/go-btfs-cmds"
+	config "github.com/bittorrent/go-btfs-config"
+	cserial "github.com/bittorrent/go-btfs-config/serialize"
 	"github.com/bittorrent/go-btfs/bindata"
 	"github.com/bittorrent/go-btfs/chain"
 	cc "github.com/bittorrent/go-btfs/chain/config"
+	chainconfig "github.com/bittorrent/go-btfs/chain/config"
 	utilmain "github.com/bittorrent/go-btfs/cmd/btfs/util"
 	oldcmds "github.com/bittorrent/go-btfs/commands"
 	"github.com/bittorrent/go-btfs/core"
@@ -37,12 +47,18 @@ import (
 	corerepo "github.com/bittorrent/go-btfs/core/corerepo"
 	libp2p "github.com/bittorrent/go-btfs/core/node/libp2p"
 	nodeMount "github.com/bittorrent/go-btfs/fuse/node"
+	"github.com/bittorrent/go-btfs/repo"
 	fsrepo "github.com/bittorrent/go-btfs/repo/fsrepo"
-	migrate "github.com/bittorrent/go-btfs/repo/fsrepo/migrations"
+	"github.com/bittorrent/go-btfs/reportstatus"
+	"github.com/bittorrent/go-btfs/settlement/swap/vault"
 	"github.com/bittorrent/go-btfs/spin"
 	"github.com/bittorrent/go-btfs/transaction"
 	"github.com/bittorrent/go-btfs/transaction/crypto"
+	"github.com/bittorrent/go-btfs/transaction/storage"
+	"github.com/ethereum/go-ethereum/common"
 
+	cp "github.com/bittorrent/go-btfs-common/crypto"
+	nodepb "github.com/bittorrent/go-btfs-common/protos/node"
 	multierror "github.com/hashicorp/go-multierror"
 	util "github.com/ipfs/go-ipfs-util"
 	mprome "github.com/ipfs/go-metrics-prometheus"
@@ -52,8 +68,6 @@ import (
 	manet "github.com/multiformats/go-multiaddr/net"
 	prometheus "github.com/prometheus/client_golang/prometheus"
 	promauto "github.com/prometheus/client_golang/prometheus/promauto"
-	cp "github.com/tron-us/go-btfs-common/crypto"
-	nodepb "github.com/tron-us/go-btfs-common/protos/node"
 )
 
 const (
@@ -73,6 +87,7 @@ const (
 	routingOptionDHTKwd       = "dht"
 	routingOptionDHTServerKwd = "dhtserver"
 	routingOptionNoneKwd      = "none"
+	routingOptionCustomKwd    = "custom"
 	routingOptionDefaultKwd   = "default"
 	unencryptTransportKwd     = "disable-transport-encryption"
 	unrestrictedApiAccessKwd  = "unrestricted-api"
@@ -88,6 +103,7 @@ const (
 	chainID                   = "chain-id"
 	// apiAddrKwd    = "address-api"
 	// swarmAddrKwd  = "address-swarm"
+	enableS3CompatibleAPIKwd = "s3-compatible-api"
 )
 
 // BTFS daemon test exit error code
@@ -215,11 +231,12 @@ Headers.
 		// TODO: add way to override addresses. tricky part: updating the config if also --init.
 		// cmds.StringOption(apiAddrKwd, "Address for the daemon rpc API (overrides config)"),
 		// cmds.StringOption(swarmAddrKwd, "Address for the swarm socket (overrides config)"),
+		cmds.BoolOption(enableS3CompatibleAPIKwd, "Enable s3-compatible-api server"),
 	},
 	Subcommands: map[string]*cmds.Command{},
 	NoRemote:    true,
 	Extra:       commands.CreateCmdExtras(commands.SetDoesNotUseConfigAsInput(true)),
-	Run:         daemonFunc,
+	Run:         wrapDaemonFunc,
 }
 
 // defaultMux tells mux to serve path using the default muxer. This is
@@ -233,10 +250,13 @@ func defaultMux(path string) corehttp.ServeOption {
 	}
 }
 
-func daemonFunc(req *cmds.Request, re cmds.ResponseEmitter, env cmds.Environment) (_err error) {
-	//swapprotocol.Req = req
-	//swapprotocol.Env = env
+func wrapDaemonFunc(req *cmds.Request, re cmds.ResponseEmitter, env cmds.Environment) (_err error) {
+	_err = daemonFunc(req, re, env)
+	commands.NotifyAndWaitIfOnRestarting()
+	return
+}
 
+func daemonFunc(req *cmds.Request, re cmds.ResponseEmitter, env cmds.Environment) (_err error) {
 	cctx := env.(*oldcmds.Context)
 	_, b := os.LookupEnv(path.BtfsPathKey)
 	if !b {
@@ -285,6 +305,7 @@ func daemonFunc(req *cmds.Request, re cmds.ResponseEmitter, env cmds.Environment
 	// first, whether user has provided the initialization flag. we may be
 	// running in an uninitialized state.
 	initialize, _ := req.Options[initOptionKwd].(bool)
+	hValue, hasHval := req.Options[hValueKwd].(string)
 	inited := false
 	if initialize {
 		cfg := cctx.ConfigRoot
@@ -298,9 +319,12 @@ func daemonFunc(req *cmds.Request, re cmds.ResponseEmitter, env cmds.Environment
 					return err
 				}
 			}
+			if hasHval && profiles == "" {
+				profiles = "storage-host"
+			}
 
 			if err = doInit(os.Stdout, cfg, false, utilmain.NBitsForKeypairDefault, profiles, conf,
-				keyTypeDefault, "", "", false); err != nil {
+				keyTypeDefault, "", "", false, false); err != nil {
 				return err
 			}
 
@@ -313,40 +337,13 @@ func daemonFunc(req *cmds.Request, re cmds.ResponseEmitter, env cmds.Environment
 	repo, err := fsrepo.Open(cctx.ConfigRoot)
 	switch err {
 	default:
+		if strings.Contains(err.Error(), "someone else has the lock") {
+			fmt.Println(`Error:Someone else has the lock;
+What causes this error: there is already one daemon process running in background
+Solution: kill it first and run btfs daemon again.
+If the user need to start multiple nodes on the same machine, the configuration needs to be modified to a new place.`)
+		}
 		return err
-	case fsrepo.ErrNeedMigration:
-		domigrate, found := req.Options[migrateKwd].(bool)
-		fmt.Println("Found outdated fs-repo, migrations need to be run.")
-
-		if !found {
-			domigrate = YesNoPrompt("Run migrations now? [y/N]")
-		}
-
-		if !domigrate {
-			fmt.Println("Not running migrations of fs-repo now.")
-			fmt.Println("Please get fs-repo-migrations from https://dist.ipfs.io")
-			return fmt.Errorf("fs-repo requires migration")
-		}
-
-		curPath, err := fsrepo.BestKnownPath()
-		if err != nil {
-			return err
-		}
-		// Set to get ipfs' fs-repo-migrations to work without hacks
-		os.Setenv("IPFS_PATH", curPath)
-		err = migrate.RunMigration(fsrepo.RepoVersion)
-		if err != nil {
-			fmt.Println("The migrations of fs-repo failed:")
-			fmt.Printf("  %s\n", err)
-			fmt.Println("If you think this is a bug, please file an issue and include this whole log output.")
-			fmt.Println("  https://github.com/ipfs/fs-repo-migrations")
-			return err
-		}
-
-		repo, err = fsrepo.Open(cctx.ConfigRoot)
-		if err != nil {
-			return err
-		}
 	case nil:
 		break
 	}
@@ -358,6 +355,21 @@ func daemonFunc(req *cmds.Request, re cmds.ResponseEmitter, env cmds.Environment
 	cfg, err := cctx.GetConfig()
 	if err != nil {
 		return err
+	}
+
+	if !inited {
+		migrated := config.MigrateConfig(cfg, false, hasHval)
+		if cfg.ChainInfo.PriceOracleAddress != "" {
+			cfg.ChainInfo.PriceOracleAddress = ""
+			migrated = true
+		}
+		if migrated {
+			// Flush changes if migrated
+			err = repo.SetConfig(cfg)
+			if err != nil {
+				return err
+			}
+		}
 	}
 
 	// Print self information for logging and debugging purposes
@@ -388,55 +400,133 @@ func daemonFunc(req *cmds.Request, re cmds.ResponseEmitter, env cmds.Environment
 	fmt.Println("the address of Bttc format is: ", address0x)
 	fmt.Println("the address of Tron format is: ", keys.Base58Address)
 
+	SimpleMode := cfg.SimpleMode
+	if SimpleMode == false {
+		// guide server init
+		optionApiAddr, _ := req.Options[commands.ApiOption].(string)
+		guide.SetServerAddr(cfg.Addresses.API, optionApiAddr)
+		guide.SetInfo(&guide.Info{
+			BtfsVersion: version.CurrentVersionNumber,
+			HostID:      cfg.Identity.PeerID,
+			BttcAddress: address0x.String(),
+			PrivateKey:  hex.EncodeToString(pkbytesOri[4:]),
+		})
+		guide.StartServer()
+		defer guide.TryShutdownServer()
+	}
+
 	//chain init
-	statestore, err := chain.InitStateStore(cctx.ConfigRoot)
+	configRoot := cctx.ConfigRoot
+	statestore, err := chain.InitStateStore(configRoot)
 	if err != nil {
 		fmt.Println("init statestore err: ", err)
 		return err
 	}
+	defer func() {
+		statestore.Close()
+	}()
 
-	chainid := cc.DefaultChain
-
-	chainidstr, found := req.Options[chainID].(string)
-	if found {
-		chainid, err = strconv.ParseInt(chainidstr, 10, 64)
+	if SimpleMode == false {
+		chainid, stored, err := getChainID(req, cfg, statestore)
 		if err != nil {
 			return err
 		}
-	}
-
-	//endpoint
-	chainInfo, err := chain.InitChain(context.Background(), statestore, singer, time.Duration(1000000000), chainid, cfg.Identity.PeerID)
-	if err != nil {
-		fmt.Println("init chain err: ", err)
-		return err
-	}
-
-	// Sync the with the given Ethereum backend:
-	isSynced, _, err := transaction.IsSynced(context.Background(), chainInfo.Backend, chain.MaxDelay)
-	if err != nil {
-		return fmt.Errorf("is synced: %w", err)
-	}
-
-	if !isSynced {
-		log.Infof("waiting to sync with the Ethereum backend")
-
-		err := transaction.WaitSynced(context.Background(), chainInfo.Backend, chain.MaxDelay)
+		chainCfg, err := chainconfig.InitChainConfig(cfg, stored, chainid)
 		if err != nil {
-			return fmt.Errorf("waiting backend sync: %w", err)
+			return err
 		}
-	}
 
-	deployGasPrice, found := req.Options[deploymentGasPrice].(string)
-	if !found {
-		deployGasPrice = chainInfo.Chainconfig.DeploymentGas
-	}
+		// upgrade factory to v2 if necessary
+		needUpdateFactory := false
+		needUpdateFactory, err = doIfNeedUpgradeFactoryToV2(chainid, chainCfg, statestore, repo, cfg, configRoot)
+		if err != nil {
+			fmt.Printf("upgrade vault contract failed, err=%s\n", err)
+			return err
+		}
+		if needUpdateFactory { // no error means upgrade preparation done, re-init the statestore
+			statestore, err = chain.InitStateStore(configRoot)
+			if err != nil {
+				fmt.Println("init statestore err: ", err)
+				return err
+			}
+			err = chain.StoreChainIdIfNotExists(chainid, statestore)
+			if err != nil {
+				fmt.Printf("save chainid failed, err: %s\n", err)
+				return
+			}
+		}
 
-	/*settleinfo*/
-	_, err = chain.InitSettlement(context.Background(), statestore, chainInfo, deployGasPrice, chainInfo.ChainID)
-	if err != nil {
-		fmt.Println("init settlement err: ", err)
-		return err
+		tokencfg.InitToken(chainid)
+
+		//endpoint
+		chainInfo, err := chain.InitChain(context.Background(), statestore, singer, time.Duration(1000000000),
+			chainid, cfg.Identity.PeerID, chainCfg)
+		if err != nil {
+			return err
+		}
+
+		// Sync the with the given Ethereum backend:
+		isSynced, _, err := transaction.IsSynced(context.Background(), chainInfo.Backend, chain.MaxDelay)
+		if err != nil {
+			return fmt.Errorf("is synced: %w", err)
+		}
+
+		if !isSynced {
+			log.Infof("waiting to sync with the Ethereum backend")
+
+			err := transaction.WaitSynced(context.Background(), chainInfo.Backend, chain.MaxDelay)
+			if err != nil {
+				return fmt.Errorf("waiting backend sync: %w", err)
+			}
+		}
+
+		deployGasPrice, found := req.Options[deploymentGasPrice].(string)
+		if !found {
+			deployGasPrice = chainInfo.Chainconfig.DeploymentGas
+		}
+
+		/*settleinfo*/
+		settleInfo, err := chain.InitSettlement(context.Background(), statestore, chainInfo, deployGasPrice, chainInfo.ChainID)
+		if err != nil {
+			fmt.Println("init settlement err: ", err)
+			if strings.Contains(err.Error(), "insufficient funds") {
+				fmt.Println("Please recharge BTT to your address to solve this error")
+			}
+			if strings.Contains(err.Error(), "contract deployment failed") {
+				fmt.Println(`Solution1: It is recommended to check if the balance is sufficient. If the balance is low, it is recommended to top up.`)
+				fmt.Println(`Solution2: Suggest to redeploy.`)
+			}
+
+			return err
+		}
+
+		/*upgrade vault implementation*/
+		oldImpl, newImpl, err := settleInfo.VaultService.UpgradeTo(context.Background(), chainInfo.Chainconfig.VaultLogicAddress)
+		if err != nil {
+			emsg := err.Error()
+			if strings.Contains(emsg, "already upgraded") {
+				fmt.Printf("vault implementation is updated: %s\n", chainInfo.Chainconfig.VaultLogicAddress)
+				err = nil
+			} else {
+				fmt.Println("upgrade vault implementation err: ", err)
+				return err
+			}
+		} else {
+			fmt.Printf("vault logic implementation upgrade from %s to %s\n", oldImpl, newImpl)
+		}
+
+		// init report online info
+		err = CheckExistLastOnlineReportV2(cfg, configRoot, chainid)
+		if err != nil {
+			fmt.Println("check report status, err: ", err)
+			return err
+		}
+
+		err = CheckHubDomainConfig(cfg, configRoot, chainid)
+		if err != nil {
+			fmt.Println("check report status, err: ", err)
+			return err
+		}
 	}
 
 	// init ip2location db
@@ -444,17 +534,6 @@ func daemonFunc(req *cmds.Request, re cmds.ResponseEmitter, env cmds.Environment
 		// log init ip2location err
 		fmt.Println("init ip2location err: ", err)
 		log.Errorf("init ip2location err:%+v", err)
-	}
-
-	hValue, hasHval := req.Options[hValueKwd].(string)
-
-	migrated := config.MigrateConfig(cfg, inited, hasHval)
-	if migrated {
-		// Flush changes if migrated
-		err = repo.SetConfig(cfg)
-		if err != nil {
-			return err
-		}
 	}
 
 	offline, _ := req.Options[offlineKwd].(bool)
@@ -501,12 +580,7 @@ func daemonFunc(req *cmds.Request, re cmds.ResponseEmitter, env cmds.Environment
 
 	routingOption, _ := req.Options[routingOptionKwd].(string)
 	if routingOption == routingOptionDefaultKwd {
-		cfg, err := repo.Config()
-		if err != nil {
-			return err
-		}
-
-		routingOption = cfg.Routing.Type
+		routingOption = cfg.Routing.Type.String()
 		if routingOption == "" {
 			routingOption = routingOptionDHTKwd
 		}
@@ -522,6 +596,14 @@ func daemonFunc(req *cmds.Request, re cmds.ResponseEmitter, env cmds.Environment
 		ncfg.Routing = libp2p.DHTServerOption
 	case routingOptionNoneKwd:
 		ncfg.Routing = libp2p.NilRouterOption
+	case routingOptionCustomKwd:
+		ncfg.Routing = libp2p.ConstructDelegatedRouting(
+			cfg.Routing.Routers,
+			cfg.Routing.Methods,
+			cfg.Identity.PeerID,
+			cfg.Addresses.Swarm,
+			cfg.Identity.PrivKey,
+		)
 	default:
 		return fmt.Errorf("unrecognized routing option: %s", routingOption)
 	}
@@ -566,8 +648,13 @@ func daemonFunc(req *cmds.Request, re cmds.ResponseEmitter, env cmds.Environment
 	}
 	node.Process.AddChild(goprocess.WithTeardown(cctx.Plugins.Close))
 
+	if SimpleMode == false {
+		// if the guide server was started, shutdown it
+		guide.TryShutdownServer()
+	}
+
 	// construct api endpoint - every time
-	apiErrc, err := serveHTTPApi(req, cctx)
+	apiErrc, err := serveHTTPApi(req, cctx, SimpleMode)
 	if err != nil {
 		return err
 	}
@@ -628,22 +715,56 @@ func daemonFunc(req *cmds.Request, re cmds.ResponseEmitter, env cmds.Environment
 
 	// BTFS functional test
 	if runStartupTest {
-		functest(cfg.Services.StatusServerDomain, cfg.Identity.PeerID, hValue)
+		functest(cfg.Services.OnlineServerDomain, cfg.Identity.PeerID, hValue)
 	}
 
-	// set Analytics flag if specified
-	if dc, ok := req.Options[enableDataCollection]; ok == true {
-		node.Repo.SetConfigKey("Experimental.Analytics", dc)
-	}
-	// Spin jobs in the background
-	spin.RenterSessions(req, env)
-	api, err := cmdenv.GetApi(env, req)
+	// Init s3 providers
+	err = s3.InitProviders(statestore)
 	if err != nil {
 		return err
 	}
-	spin.Analytics(api, cctx.ConfigRoot, node, version.CurrentVersionNumber, hValue)
-	spin.Hosts(node, env)
-	spin.Contracts(node, req, env, nodepb.ContractStat_HOST.String())
+
+	// Init access-key
+	accesskey.InitService(s3.GetProviders())
+
+	// Start s3-compatible-api server
+	s3OptEnable, s3Opt := req.Options[enableS3CompatibleAPIKwd].(bool)
+	if s3OptEnable || (!s3Opt && cfg.S3CompatibleAPI.Enable) {
+		s3Server := s3.NewServer(cfg.S3CompatibleAPI)
+		err = s3Server.Start()
+		if err != nil {
+			fmt.Printf("S3-Compatible-API server: %v\n", err)
+			return
+		}
+		fmt.Printf("S3-Compatible-API server started, endpoint-url: http://%s\n", cfg.S3CompatibleAPI.Address)
+		defer func() {
+			err = s3Server.Stop()
+			if err != nil {
+				fmt.Printf("S3-Compatible-API server: %v\n", err)
+			}
+		}()
+	}
+
+	if SimpleMode == false {
+		// set Analytics flag if specified
+		if dc, ok := req.Options[enableDataCollection]; ok == true {
+			node.Repo.SetConfigKey("Experimental.Analytics", dc)
+		}
+		// Spin jobs in the background
+		spin.RenterSessions(req, env)
+		api, err := cmdenv.GetApi(env, req)
+		if err != nil {
+			return err
+		}
+
+		spin.Analytics(api, cctx.ConfigRoot, node, version.CurrentVersionNumber, hValue)
+		spin.Hosts(node, env)
+		spin.Contracts(node, req, env, nodepb.ContractStat_HOST.String())
+		spin.RestartFixChequeCashOut()
+
+		// Start auto-renewal service for storage files
+		spin.AutoRenewalService(node, req, env)
+	}
 
 	// Give the user some immediate feedback when they hit C-c
 	go func() {
@@ -666,7 +787,7 @@ func daemonFunc(req *cmds.Request, re cmds.ResponseEmitter, env cmds.Environment
 }
 
 // serveHTTPApi collects options, creates listener, prints status message and starts serving requests
-func serveHTTPApi(req *cmds.Request, cctx *oldcmds.Context) (<-chan error, error) {
+func serveHTTPApi(req *cmds.Request, cctx *oldcmds.Context, SimpleMode bool) (<-chan error, error) {
 	cfg, err := cctx.GetConfig()
 	if err != nil {
 		return nil, fmt.Errorf("serveHTTPApi: GetConfig() failed: %s", err)
@@ -714,7 +835,9 @@ func serveHTTPApi(req *cmds.Request, cctx *oldcmds.Context) (<-chan error, error
 		// Browsers require TCP.
 		switch listener.Addr().Network() {
 		case "tcp", "tcp4", "tcp6":
-			fmt.Printf("Dashboard: http://%s/dashboard\n", listener.Addr())
+			if SimpleMode == false {
+				fmt.Printf("Dashboard: http://%s/dashboard\n", listener.Addr())
+			}
 		}
 	}
 
@@ -723,9 +846,9 @@ func serveHTTPApi(req *cmds.Request, cctx *oldcmds.Context) (<-chan error, error
 	// only the webui objects are allowed.
 	// if you know what you're doing, go ahead and pass --unrestricted-api.
 	unrestricted, _ := req.Options[unrestrictedApiAccessKwd].(bool)
-	gatewayOpt := corehttp.GatewayOption(false, corehttp.WebUIPaths...)
+	gatewayOpt := corehttp.GatewayOption(corehttp.WebUIPaths...)
 	if unrestricted {
-		gatewayOpt = corehttp.GatewayOption(true, "/btfs", "/btns")
+		gatewayOpt = corehttp.GatewayOption("/btfs", "/btns")
 	}
 
 	var opts = []corehttp.ServeOption{
@@ -739,7 +862,9 @@ func serveHTTPApi(req *cmds.Request, cctx *oldcmds.Context) (<-chan error, error
 		corehttp.VersionOption(),
 		defaultMux("/debug/vars"),
 		defaultMux("/debug/pprof/"),
+		defaultMux("/debug/stack"),
 		corehttp.MutexFractionOption("/debug/pprof-mutex/"),
+		corehttp.BlockProfileRateOption("/debug/pprof-block/"),
 		corehttp.MetricsScrapingOption("/debug/metrics/prometheus"),
 		corehttp.LogOption(),
 	}
@@ -773,6 +898,66 @@ func serveHTTPApi(req *cmds.Request, cctx *oldcmds.Context) (<-chan error, error
 	}()
 
 	return errc, nil
+}
+
+func getInputChainID(req *cmds.Request) (chainid int64, err error) {
+	inputChainIdStr, found := req.Options[chainID].(string)
+	if found {
+		inputChainid, err := strconv.ParseInt(inputChainIdStr, 10, 64)
+		if err != nil {
+			return 0, err
+		}
+
+		return inputChainid, nil
+	}
+	return 0, nil
+}
+
+func getChainID(req *cmds.Request, cfg *config.Config, stateStorer storage.StateStorer) (chainId int64, stored bool, err error) {
+	cfgChainId := cfg.ChainInfo.ChainId
+	inputChainId, err := getInputChainID(req)
+	if err != nil {
+		return 0, stored, err
+	}
+	storeChainid, err := chain.GetChainIdFromDisk(stateStorer)
+	if err != nil {
+		return 0, stored, err
+	}
+
+	chainId = cc.DefaultChain
+	//config chain version, must be have cfgChainId
+	if storeChainid > 0 {
+		// on moving, from old version to new version, later must be sync info
+		if cfgChainId == 0 && cfg.ChainInfo.Endpoint == "" {
+			chainId = storeChainid
+			stored = false
+		} else { // not move, new version start.
+			// compare cfg chain id and leveldb chain id
+			if storeChainid != cfgChainId {
+				return 0, stored, errors.New(
+					fmt.Sprintf("current chainId=%d is different from config chainId=%d, "+
+						"you can not change chain id in config file", storeChainid, cfgChainId))
+			}
+
+			// compare input chain id and leveldb chain id
+			if inputChainId > 0 && storeChainid != inputChainId {
+				return 0, stored, errors.New(
+					fmt.Sprintf("current chainId=%d is different from input chainId=%d, "+
+						"you can not change chain id with --chain-id when node start", storeChainid, inputChainId))
+			}
+
+			chainId = storeChainid
+			stored = true
+		}
+	} else { // not move, old version start.
+		// old version, should be inputChainId first, DefaultChainId second.
+		if inputChainId > 0 {
+			chainId = inputChainId
+		}
+		stored = false
+	}
+
+	return chainId, stored, nil
 }
 
 // printSwarmAddrs prints the addresses of the host
@@ -816,7 +1001,9 @@ func serveHTTPGateway(req *cmds.Request, cctx *oldcmds.Context) (<-chan error, e
 	if !writableOptionFound {
 		writable = cfg.Gateway.Writable
 	}
-
+	if writable {
+		log.Errorf("Support for Gateway.Writable and --writable has been REMOVED. Please remove it from your config file or CLI.")
+	}
 	listeners, err := sockets.TakeListeners("io.ipfs.gateway")
 	if err != nil {
 		return nil, fmt.Errorf("serveHTTPGateway: socket activation failed: %s", err)
@@ -846,14 +1033,8 @@ func serveHTTPGateway(req *cmds.Request, cctx *oldcmds.Context) (<-chan error, e
 		listeners = append(listeners, gwLis)
 	}
 
-	// we might have listened to /tcp/0 - let's see what we are listing on
-	gwType := "readonly"
-	if writable {
-		gwType = "writable"
-	}
-
 	for _, listener := range listeners {
-		fmt.Printf("Gateway (%s) server listening on %s\n", gwType, listener.Multiaddr())
+		fmt.Printf("Gateway server listening on %s\n", listener.Multiaddr())
 	}
 
 	cmdctx := *cctx
@@ -862,7 +1043,8 @@ func serveHTTPGateway(req *cmds.Request, cctx *oldcmds.Context) (<-chan error, e
 	var opts = []corehttp.ServeOption{
 		corehttp.MetricsCollectionOption("gateway"),
 		corehttp.HostnameOption(),
-		corehttp.GatewayOption(writable, "/btfs", "/btns"),
+		// TODO: rm writable
+		corehttp.GatewayOption("/btfs", "/btns"),
 		corehttp.VersionOption(),
 		corehttp.CheckVersionOption(),
 		corehttp.CommandsROOption(cmdctx),
@@ -880,7 +1062,9 @@ func serveHTTPGateway(req *cmds.Request, cctx *oldcmds.Context) (<-chan error, e
 	if err != nil {
 		return nil, fmt.Errorf("serveHTTPGateway: ConstructNode() failed: %s", err)
 	}
-
+	if len(cfg.Gateway.PathPrefixes) > 0 {
+		log.Errorf("Support for custom Gateway.PathPrefixes was removed")
+	}
 	errc := make(chan error)
 	var wg sync.WaitGroup
 	for _, lis := range listeners {
@@ -965,7 +1149,7 @@ func serveHTTPRemoteApi(req *cmds.Request, cctx *oldcmds.Context) (<-chan error,
 	return errc, nil
 }
 
-//collects options and opens the fuse mountpoint
+// collects options and opens the fuse mountpoint
 func mountFuse(req *cmds.Request, cctx *oldcmds.Context) error {
 	cfg, err := cctx.GetConfig()
 	if err != nil {
@@ -1089,7 +1273,7 @@ func getBtfsBinaryPath() (string, error) {
 	return latestBtfsBinaryPath, nil
 }
 
-func functest(statusServerDomain, peerId, hValue string) {
+func functest(onlineServerDomain, peerId, hValue string) {
 	btfsBinaryPath, err := getBtfsBinaryPath()
 	if err != nil {
 		fmt.Printf("Get btfs path failed, BTFS daemon test skipped\n")
@@ -1097,7 +1281,7 @@ func functest(statusServerDomain, peerId, hValue string) {
 	}
 
 	// prepare functional test before start btfs daemon
-	ready_to_test := prepare_test(btfsBinaryPath, statusServerDomain, peerId, hValue)
+	ready_to_test := prepare_test(btfsBinaryPath, onlineServerDomain, peerId, hValue)
 	// start btfs functional test
 	if ready_to_test {
 		test_success := false
@@ -1106,7 +1290,7 @@ func functest(statusServerDomain, peerId, hValue string) {
 			err := get_functest(btfsBinaryPath)
 			if err != nil {
 				fmt.Printf("BTFS daemon get file test failed! Reason: %v\n", err)
-				SendError(err.Error(), statusServerDomain, peerId, hValue)
+				SendError(err.Error(), onlineServerDomain, peerId, hValue)
 			} else {
 				fmt.Printf("BTFS daemon get file test succeeded!\n")
 				test_success = true
@@ -1122,7 +1306,7 @@ func functest(statusServerDomain, peerId, hValue string) {
 		for i := 0; i < 2; i++ {
 			if err := add_functest(btfsBinaryPath, peerId); err != nil {
 				fmt.Printf("BTFS daemon add file test failed! Reason: %v\n", err)
-				SendError(err.Error(), statusServerDomain, peerId, hValue)
+				SendError(err.Error(), onlineServerDomain, peerId, hValue)
 			} else {
 				fmt.Printf("BTFS daemon add file test succeeded!\n")
 				test_success = true
@@ -1136,4 +1320,177 @@ func functest(statusServerDomain, peerId, hValue string) {
 	} else {
 		fmt.Printf("BTFS daemon test skipped\n")
 	}
+}
+
+// VaultFactory upgraded to V2, we need re-deploy a vault for user
+func doIfNeedUpgradeFactoryToV2(chainid int64, chainCfg *chainconfig.ChainConfig, statestore storage.StateStorer, repo repo.Repo, cfg *config.Config, configRoot string) (need bool, err error) {
+
+	currChainCfg, ok := chainconfig.GetChainConfig(chainid)
+	if !ok {
+		err = errors.New(fmt.Sprintf("chain %d is not supported yet", chainid))
+		return
+	}
+
+	confFactory := cfg.ChainInfo.CurrentFactory      // Factory address from config file, may be ""
+	currFactory := currChainCfg.CurrentFactory.Hex() // Factory address read from source code
+	if !chainconfig.IsV2FactoryAddr(currFactory) {
+		return
+	}
+
+	// calculate whether need to upgrade factory to v2
+	if confFactory == "" {
+		need = true
+	} else {
+		if confFactory == currFactory {
+			need = false
+		} else {
+			need = chainconfig.IsV1FactoryAddr(confFactory)
+		}
+	}
+	if !need {
+		return
+	}
+
+	fmt.Println("prepare upgrading your vault contract")
+
+	oldVault, err := vault.GetStoredVaultAddr(statestore)
+	if err != nil {
+		return
+	}
+
+	// backup `statestore` folder
+	err = statestore.Close()
+	if err != nil {
+		return
+	}
+
+	bkSuffix := fmt.Sprintf("backup%d", rand.Intn(100))
+	err = chain.BackUpStateStore(configRoot, bkSuffix)
+	if err != nil {
+		return
+	}
+
+	// backup `config` file
+	var bkConfig string
+	bkConfig, err = repo.BackUpConfigV2(bkSuffix)
+	if err != nil {
+		fmt.Printf("backup config file failed, err: %s\n", err)
+		return
+	}
+	fmt.Printf("backup config file successfully to %s\n", bkConfig)
+
+	// update factory address and other chain info to config file.
+	// note that we only changed the `CurrentFactory`, so we won't overide other chaininfo field in the config file.
+	chainCfg.CurrentFactory = common.HexToAddress(currFactory)
+
+	cfg.ChainInfo.ChainId = chainid // set these fields here is a little tricky
+	cfg.ChainInfo.Endpoint = chainCfg.Endpoint
+	cfg.ChainInfo.CurrentFactory = chainCfg.CurrentFactory.Hex()
+	cfg.ChainInfo.PriceOracleAddress = chainCfg.PriceOracleAddress.Hex()
+
+	err = commands.SyncConfigChainInfoV2(configRoot, chainid, chainCfg.Endpoint, chainCfg.CurrentFactory, chainCfg.PriceOracleAddress)
+	if err != nil {
+		return
+	}
+
+	zeroaddr := common.Address{}
+	if oldVault != zeroaddr {
+		fmt.Printf("your old vault address is %s\n", oldVault)
+	}
+	fmt.Println("will re-deploy a vault contract for you")
+	return
+}
+
+// CheckExistLastOnlineReport sync conf and lastOnlineInfo
+func CheckExistLastOnlineReport(cfg *config.Config, configRoot string, chainId int64, reportStatusServ reportstatus.Service) error {
+	lastOnline, err := chain.GetLastOnline()
+	if err != nil {
+		return err
+	}
+
+	// if nil, set config online status config
+	if lastOnline == nil {
+		var reportOnline bool
+		var reportStatusContract bool
+		if cfg.Experimental.StorageHostEnabled {
+			reportOnline = true
+			reportStatusContract = true
+		}
+
+		var onlineServerDomain string
+		if chainId == 199 {
+			onlineServerDomain = config.DefaultServicesConfig().OnlineServerDomain
+		} else {
+			onlineServerDomain = config.DefaultServicesConfigTestnet().OnlineServerDomain
+		}
+
+		err = commands.SyncConfigOnlineCfg(configRoot, onlineServerDomain, reportOnline, reportStatusContract)
+		if err != nil {
+			return err
+		}
+	}
+
+	// if nil, set last online info
+	if lastOnline == nil {
+		err = reportStatusServ.CheckLastOnlineInfo(cfg.Identity.PeerID, cfg.Identity.BttcAddr)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CheckExistLastOnlineReport sync conf and lastOnlineInfo
+func CheckHubDomainConfig(cfg *config.Config, configRoot string, chainId int64) error {
+	var hubServerDomain string
+	if chainId == 199 {
+		hubServerDomain = config.DefaultServicesConfig().HubDomain
+	} else {
+		hubServerDomain = config.DefaultServicesConfigTestnet().HubDomain
+	}
+
+	if hubServerDomain != cfg.Services.HubDomain {
+		err := commands.SyncHubDomainConfig(configRoot, hubServerDomain)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// CheckExistLastOnlineReportV2 sync conf and lastOnlineInfo
+func CheckExistLastOnlineReportV2(cfg *config.Config, configRoot string, chainId int64) error {
+	lastOnline, err := chain.GetLastOnline()
+	if err != nil {
+		return err
+	}
+
+	// if nil, set config online status config
+	if lastOnline == nil {
+		var reportOnline bool
+		if cfg.Experimental.StorageHostEnabled {
+			reportOnline = true
+		}
+
+		var onlineServerDomain string
+		if chainId == 199 {
+			onlineServerDomain = config.DefaultServicesConfig().OnlineServerDomain
+		} else {
+			onlineServerDomain = config.DefaultServicesConfigTestnet().OnlineServerDomain
+		}
+
+		err = commands.SyncConfigOnlineCfgV2(configRoot, onlineServerDomain, reportOnline)
+		if err != nil {
+			return err
+		}
+	}
+
+	// if nil, set last online info
+	if lastOnline == nil {
+		if err != spin.GetLastOnlineInfoWhenNodeMigration(context.Background(), cfg) {
+			return err
+		}
+	}
+	return nil
 }

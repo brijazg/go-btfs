@@ -2,16 +2,20 @@ package coreunix
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"io/ioutil"
+	"os"
 	gopath "path"
+	"time"
 
 	"container/list"
 	"encoding/json"
-	"github.com/TRON-US/go-btfs-files"
-	"github.com/TRON-US/go-unixfs"
-	uio "github.com/TRON-US/go-unixfs/io"
+
+	files "github.com/bittorrent/go-btfs-files"
+	"github.com/bittorrent/go-unixfs"
+	uio "github.com/bittorrent/go-unixfs/io"
 	ipld "github.com/ipfs/go-ipld-format"
 	dag "github.com/ipfs/go-merkledag"
 )
@@ -43,13 +47,13 @@ func NewReedSolomonAdder(adder *Adder) (*ReedSolomonAdder, error) {
 }
 
 // AddAllAndPin adds the given request's files and pin them.
-func (rsadder *ReedSolomonAdder) AddAllAndPin(file files.Node) (ipld.Node, error) {
+func (rsadder *ReedSolomonAdder) AddAllAndPin(ctx context.Context, file files.Node) (ipld.Node, error) {
 	if rsadder.Pin {
-		rsadder.unlocker = rsadder.gcLocker.PinLock()
+		rsadder.unlocker = rsadder.gcLocker.PinLock(ctx)
 	}
 	defer func() {
 		if rsadder.unlocker != nil {
-			rsadder.unlocker.Unlock()
+			rsadder.unlocker.Unlock(ctx)
 		}
 	}()
 
@@ -63,7 +67,7 @@ func (rsadder *ReedSolomonAdder) AddAllAndPin(file files.Node) (ipld.Node, error
 		}
 	}()
 
-	n, err := rsadder.addFileNode("", file, fileList, true)
+	n, err := rsadder.addFileNode(ctx, "", file, fileList, true)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +84,7 @@ func (rsadder *ReedSolomonAdder) AddAllAndPin(file files.Node) (ipld.Node, error
 
 	var nd ipld.Node
 	if n.Path() == "" && n.NodeSize() == 0 {
-		nd, err = rsadder.addToMfs(file)
+		nd, err = rsadder.addToMfs(ctx, file)
 		if err != nil {
 			return nil, err
 		}
@@ -114,7 +118,7 @@ func (rsadder *ReedSolomonAdder) AddAllAndPin(file files.Node) (ipld.Node, error
 		return nd, nil
 	}
 
-	if err := rsadder.PinRoot(nd); err != nil {
+	if err := rsadder.PinRoot(ctx, nd); err != nil {
 		return nil, err
 	}
 
@@ -123,13 +127,21 @@ func (rsadder *ReedSolomonAdder) AddAllAndPin(file files.Node) (ipld.Node, error
 
 // addFileNode traverses the directory tree under
 // the given `file` in a bottom up DFS way.
-func (rsadder *ReedSolomonAdder) addFileNode(path string, file files.Node, fList *list.List, toplevel bool) (uio.Node, error) {
+func (rsadder *ReedSolomonAdder) addFileNode(ctx context.Context, path string, file files.Node, fList *list.List, toplevel bool) (uio.Node, error) {
 	defer func() {
 		fList.PushFront(file)
 	}()
-	err := rsadder.maybePauseForGC()
+	err := rsadder.maybePauseForGC(ctx)
 	if err != nil {
 		return nil, err
+	}
+
+	if rsadder.FileMtime.Unix() != 0 {
+		rsadder.FileMtime = time.Now()
+	}
+
+	if rsadder.FileMode != os.FileMode(0) {
+		rsadder.FileMode = file.Mode()
 	}
 
 	if rsadder.liveNodes >= liveCacheSize {
@@ -140,7 +152,7 @@ func (rsadder *ReedSolomonAdder) addFileNode(path string, file files.Node, fList
 
 	switch f := file.(type) {
 	case files.Directory:
-		return rsadder.addDir(path, f, fList, toplevel)
+		return rsadder.addDir(ctx, path, f, fList, toplevel)
 	case *files.Symlink:
 		return rsadder.addSymlink(path, f)
 	case files.File:
@@ -150,7 +162,7 @@ func (rsadder *ReedSolomonAdder) addFileNode(path string, file files.Node, fList
 	}
 }
 
-func (rsadder *ReedSolomonAdder) addDir(path string, dir files.Directory, fList *list.List, toplevel bool) (uio.Node, error) {
+func (rsadder *ReedSolomonAdder) addDir(ctx context.Context, path string, dir files.Directory, fList *list.List, toplevel bool) (uio.Node, error) {
 	log.Infof("adding directory: %s", path)
 
 	_, dstName := gopath.Split(path)
@@ -160,14 +172,14 @@ func (rsadder *ReedSolomonAdder) addDir(path string, dir files.Directory, fList 
 			NodePath: path,
 			NodeName: dstName},
 		// Kept the following line for possible use cases than `btfs get`
-		//Directory: dir,
+		// Directory: dir,
 	}
 
 	it := dir.Entries()
 	var size uint64
 	for it.Next() {
 		fpath := gopath.Join(path, it.Name())
-		child, err := rsadder.addFileNode(fpath, it.Node(), fList, false)
+		child, err := rsadder.addFileNode(ctx, fpath, it.Node(), fList, false)
 		if err != nil {
 			return nil, err
 		}
@@ -193,7 +205,7 @@ func (rsadder *ReedSolomonAdder) addSymlink(path string, l *files.Symlink) (uio.
 			NodeName: dstName},
 		Data: l.Target,
 		// Kept the following line for the same reason as DirNode.
-		//Symlink:   *l,
+		// Symlink:   *l,
 	}, nil
 }
 
@@ -249,7 +261,7 @@ func (rsadder *ReedSolomonAdder) addFile(path string, file files.File) (uio.Node
 			StartOffset: currentOffset,
 		},
 		// Kept the following line for the same reason as DirNode.
-		//File: file,
+		// File: file,
 	}
 	return node, nil
 }

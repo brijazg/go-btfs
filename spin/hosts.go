@@ -31,9 +31,9 @@ func Hosts(node *core.IpfsNode, env cmds.Environment) {
 	if cfg.Experimental.HostsSyncEnabled {
 		m := cfg.Experimental.HostsSyncMode
 		fmt.Printf("Storage host info will be synced at [%s] mode\n", m)
-		go periodicSync(hostSyncPeriod, hostSyncTimeout+hostSortTimeout, "hosts",
+		go periodicSync(hostSyncPeriod, hostSyncTimeout+hostSortTimeout, "sp",
 			func(ctx context.Context) error {
-				_, err := hosts.SyncHosts(ctx, node, m)
+				_, err := hosts.SyncSPs(ctx, node, m, cfg)
 				return err
 			})
 	}
@@ -41,7 +41,7 @@ func Hosts(node *core.IpfsNode, env cmds.Environment) {
 		fmt.Println("Current host stats will be synced")
 		go periodicSync(hostStatsSyncPeriod, hostSyncTimeout, "host stats",
 			func(ctx context.Context) error {
-				return stats.SyncStats(ctx, cfg, node, env)
+				return stats.SyncStats(ctx, cfg, node, env, true)
 			})
 		fmt.Println("Current host settings will be synced")
 		go periodicSync(hostSettingsSyncPeriod, hostSyncTimeout, "host settings",

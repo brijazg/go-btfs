@@ -3,6 +3,7 @@ package cheque
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/bittorrent/go-btfs/utils"
 	"io"
 	"math/big"
 	"sort"
@@ -16,6 +17,7 @@ import (
 type ChequeCashListRet struct {
 	TxHash   string   `json:"tx_hash"`
 	PeerID   string   `json:"peer_id"`
+	Token    string   `json:"token"`
 	Vault    string   `json:"vault"`
 	Amount   *big.Int `json:"amount"`
 	CashTime int64    `json:"cash_time"`
@@ -36,6 +38,11 @@ var ChequeCashListCmd = &cmds.Command{
 		cmds.StringArg("limit", true, false, "page limit."),
 	},
 	Run: func(req *cmds.Request, res cmds.ResponseEmitter, env cmds.Environment) error {
+		err := utils.CheckSimpleMode(env)
+		if err != nil {
+			return err
+		}
+
 		from, err := strconv.Atoi(req.Arguments[0])
 		if err != nil {
 			return fmt.Errorf("parse from:%v failed", req.Arguments[0])
@@ -76,6 +83,7 @@ var ChequeCashListCmd = &cmds.Command{
 					r := ChequeCashListRet{
 						TxHash:   result.TxHash.String(),
 						PeerID:   peer,
+						Token:    result.Token.String(),
 						Vault:    result.Vault.String(),
 						Amount:   result.Amount,
 						CashTime: result.CashTime,

@@ -8,14 +8,17 @@ import (
 	"io/ioutil"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 
+	"github.com/bittorrent/go-btfs/chain"
 	"github.com/bittorrent/go-btfs/core/commands/cmdenv"
 	"github.com/bittorrent/go-btfs/repo"
 	"github.com/bittorrent/go-btfs/repo/fsrepo"
+	"github.com/ethereum/go-ethereum/common"
 
-	config "github.com/TRON-US/go-btfs-config"
 	cmds "github.com/bittorrent/go-btfs-cmds"
+	config "github.com/bittorrent/go-btfs-config"
 	"github.com/elgris/jsondiff"
 )
 
@@ -61,11 +64,15 @@ Set the value of the 'Datastore.Path' key:
 	},
 	Subcommands: map[string]*cmds.Command{
 		"show":    configShowCmd,
+		"reset":   resetConfigCmd,
 		"edit":    configEditCmd,
 		"replace": configReplaceCmd,
-		"profile": configProfileCmd,
-		"optin":   optInCmd,
-		"optout":  optOutCmd,
+		//"profile":             configProfileCmd,
+		"storage-host-enable": storageHostEnableCmd,
+		"sync-chain-info":     SyncChainInfoCmd,
+		"sync-simple-mode":    SyncSimpleModeCmd,
+		"optin":               optInCmd,
+		"optout":              optOutCmd,
 	},
 	Arguments: []cmds.Argument{
 		cmds.StringArg("key", true, false, "The key of the config entry (e.g. \"Addresses.API\")."),
@@ -83,7 +90,7 @@ Set the value of the 'Datastore.Path' key:
 
 		// This is a temporary fix until we move the private key out of the config file
 		switch strings.ToLower(key) {
-		case "identity", "identity.privkey", "identity.mnemonic", "identity.peerid":
+		case "identity", "identity.privkey", "identity.hexprivkey", "identity.mnemonic":
 			return fmt.Errorf("cannot show or change %s through API", key)
 		default:
 		}
@@ -183,7 +190,7 @@ NOTE: For security reasons, this command will omit your private key. If you woul
 			return err
 		}
 
-		for _, k := range []string{config.PrivKeyTag, config.MnemonicTag} {
+		for _, k := range []string{config.PrivKeyTag, config.MnemonicTag, "HexPrivKey"} {
 			err = scrubValue(cfg, []string{config.IdentityTag, k})
 			if err != nil {
 				return err
@@ -191,6 +198,55 @@ NOTE: For security reasons, this command will omit your private key. If you woul
 		}
 
 		return cmds.EmitOnce(res, &cfg)
+	},
+	Encoders: cmds.EncoderMap{
+		cmds.Text: cmds.MakeTypedEncoder(func(req *cmds.Request, w io.Writer, out *map[string]interface{}) error {
+			buf, err := config.HumanOutput(out)
+			if err != nil {
+				return err
+			}
+			buf = append(buf, byte('\n'))
+			_, err = w.Write(buf)
+			return err
+		}),
+	},
+}
+
+var resetConfigCmd = &cmds.Command{
+	Helptext: cmds.HelpText{
+		Tagline: "Output config file contents.",
+		ShortDescription: `
+NOTE: For security reasons, this command will omit your private key. If you would like to make a full backup of your config (private key included), you must copy the config file from your repo.
+`,
+	},
+	Type: map[string]interface{}{},
+	Run: func(req *cmds.Request, res cmds.ResponseEmitter, env cmds.Environment) error {
+		// var output *ConfigField
+
+		cfgRoot, err := cmdenv.GetConfigRoot(env)
+		if err != nil {
+			return err
+		}
+		r, err := fsrepo.Open(cfgRoot)
+		if err != nil {
+			return err
+		}
+		defer r.Close()
+		defaultMap := make(map[string]interface{})
+		defaultMap["Experimental.StorageClientEnabled"] = true
+		defaultMap["Experimental.StorageHostEnabled"] = true
+		defaultMap["Experimental.ReportOnline"] = true
+		defaultMap["Experimental.ReportStatusContract"] = true
+		defaultMap["ChainInfo.Endpoint"] = "https://rpc.bt.io/"
+
+		for k, v := range defaultMap {
+			_, err = setConfig(r, k, v)
+			if err != nil {
+				return err
+			}
+		}
+
+		return cmds.EmitOnce(res, defaultMap)
 	},
 	Encoders: cmds.EncoderMap{
 		cmds.Text: cmds.MakeTypedEncoder(func(req *cmds.Request, w io.Writer, out *map[string]interface{}) error {
@@ -300,6 +356,114 @@ can't be undone.
 		defer file.Close()
 
 		return replaceConfig(r, file)
+	},
+}
+
+var storageHostEnableCmd = &cmds.Command{
+	Helptext: cmds.HelpText{
+		Tagline: "host is or not.",
+	},
+	Arguments: []cmds.Argument{
+		cmds.StringArg("enable", true, false, "host is or not."),
+	},
+	Run: func(req *cmds.Request, res cmds.ResponseEmitter, env cmds.Environment) error {
+		enable, err := strconv.ParseBool(req.Arguments[0])
+		if err != nil {
+			return err
+		}
+
+		cfgRoot, err := cmdenv.GetConfigRoot(env)
+		if err != nil {
+			return err
+		}
+
+		err = SetConfigStorageHostEnable(cfgRoot, enable)
+		if err != nil {
+			return err
+		}
+
+		out := fmt.Sprintf("set storage-host-enable = %v \n    please restart the node to use it!\n", enable)
+		return cmds.EmitOnce(res, &out)
+	},
+	Encoders: cmds.EncoderMap{
+		cmds.Text: cmds.MakeTypedEncoder(func(req *cmds.Request, w io.Writer, out *string) error {
+			_, err := w.Write([]byte(*out))
+			return err
+		}),
+	},
+}
+
+var SyncChainInfoCmd = &cmds.Command{
+	Helptext: cmds.HelpText{
+		Tagline: "sync chain info.",
+	},
+	Run: func(req *cmds.Request, res cmds.ResponseEmitter, env cmds.Environment) error {
+		node, err := cmdenv.GetNode(env)
+		if err != nil {
+			return err
+		}
+
+		if !node.IsDaemon {
+			return errors.New("please start the node first, for synchronization")
+		}
+
+		cfgRoot, err := cmdenv.GetConfigRoot(env)
+		if err != nil {
+			return err
+		}
+		chainInfo := chain.ChainObject
+		err = SyncConfigChainInfo(cfgRoot, &chainInfo)
+		if err != nil {
+			return err
+		}
+
+		err = chain.StoreChainIdIfNotExists(chainInfo.ChainID, chain.StateStore)
+		if err != nil {
+			return err
+		}
+
+		out := fmt.Sprintf("sync chain info ok. \n")
+		return cmds.EmitOnce(res, &out)
+	},
+	Encoders: cmds.EncoderMap{
+		cmds.Text: cmds.MakeTypedEncoder(func(req *cmds.Request, w io.Writer, out *string) error {
+			_, err := w.Write([]byte(*out))
+			return err
+		}),
+	},
+}
+
+var SyncSimpleModeCmd = &cmds.Command{
+	Helptext: cmds.HelpText{
+		Tagline: "simple mode is true or not.",
+	},
+	Arguments: []cmds.Argument{
+		cmds.StringArg("value", true, false, "simple mode is true or not."),
+	},
+	Run: func(req *cmds.Request, res cmds.ResponseEmitter, env cmds.Environment) error {
+		enable, err := strconv.ParseBool(req.Arguments[0])
+		if err != nil {
+			return err
+		}
+
+		cfgRoot, err := cmdenv.GetConfigRoot(env)
+		if err != nil {
+			return err
+		}
+
+		err = SetSimpleMode(cfgRoot, enable)
+		if err != nil {
+			return err
+		}
+
+		out := fmt.Sprintf("set simple mode = %v \n    please restart the node to use it!\n", enable)
+		return cmds.EmitOnce(res, &out)
+	},
+	Encoders: cmds.EncoderMap{
+		cmds.Text: cmds.MakeTypedEncoder(func(req *cmds.Request, w io.Writer, out *string) error {
+			_, err := w.Write([]byte(*out))
+			return err
+		}),
 	},
 }
 
@@ -540,6 +704,161 @@ func transformConfig(configRoot string, configName string, transformer config.Tr
 	}
 
 	return oldCfg, newCfg, nil
+}
+
+func SyncConfigChainInfo(configRoot string, chainInfo *chain.ChainInfo) error {
+	r, err := fsrepo.Open(configRoot)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	cfg, err := r.Config()
+	if err != nil {
+		return err
+	}
+	cfg.ChainInfo.ChainId = chainInfo.ChainID
+	cfg.ChainInfo.CurrentFactory = chainInfo.Chainconfig.CurrentFactory.Hex()
+	cfg.ChainInfo.PriceOracleAddress = chainInfo.Chainconfig.PriceOracleAddress.Hex()
+	cfg.ChainInfo.Endpoint = chainInfo.Chainconfig.Endpoint
+
+	cfg.Identity.BttcAddr = chainInfo.OverlayAddress.Hex()
+
+	err = r.SetConfig(cfg)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func SyncConfigChainInfoV2(configRoot string, chainid int64, endpoint string, currentFactoryAddr, priceOracleAddr common.Address) error {
+	r, err := fsrepo.Open(configRoot)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	cfg, err := r.Config()
+	if err != nil {
+		return err
+	}
+	cfg.ChainInfo.ChainId = chainid
+	cfg.ChainInfo.CurrentFactory = currentFactoryAddr.Hex()
+	cfg.ChainInfo.PriceOracleAddress = priceOracleAddr.Hex()
+	cfg.ChainInfo.Endpoint = endpoint
+
+	err = r.SetConfig(cfg)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func SyncConfigOnlineCfg(configRoot string, onlineServerDomain string, reportOnline, reportStatusContract bool) error {
+	r, err := fsrepo.Open(configRoot)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	cfg, err := r.Config()
+	if err != nil {
+		return err
+	}
+	cfg.Services.OnlineServerDomain = onlineServerDomain
+	cfg.Experimental.ReportOnline = reportOnline
+	cfg.Experimental.ReportStatusContract = reportStatusContract
+
+	err = r.SetConfig(cfg)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func SyncConfigOnlineCfgV2(configRoot string, onlineServerDomain string, reportOnline bool) error {
+	r, err := fsrepo.Open(configRoot)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	cfg, err := r.Config()
+	if err != nil {
+		return err
+	}
+	cfg.Services.OnlineServerDomain = onlineServerDomain
+	cfg.Experimental.ReportOnline = reportOnline
+	cfg.Experimental.ReportStatusContract = false
+
+	err = r.SetConfig(cfg)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func SyncHubDomainConfig(configRoot string, hubServerDomain string) error {
+	r, err := fsrepo.Open(configRoot)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	cfg, err := r.Config()
+	if err != nil {
+		return err
+	}
+	cfg.Services.HubDomain = hubServerDomain
+
+	err = r.SetConfig(cfg)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func SetConfigStorageHostEnable(configRoot string, enable bool) error {
+	r, err := fsrepo.Open(configRoot)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	cfg, err := r.Config()
+	if err != nil {
+		return err
+	}
+	cfg.Experimental.StorageHostEnabled = enable
+
+	err = r.SetConfig(cfg)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func SetSimpleMode(configRoot string, enable bool) error {
+	r, err := fsrepo.Open(configRoot)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	cfg, err := r.Config()
+	if err != nil {
+		return err
+	}
+	cfg.SimpleMode = enable
+
+	err = r.SetConfig(cfg)
+	if err != nil {
+		return err
+	}
+
+	return nil
 }
 
 func getConfig(r repo.Repo, key string) (*ConfigField, error) {

@@ -26,6 +26,7 @@ vendor
 .tarball
 go-ipfs-source.tar.gz
 .idea/
+.vscode/
 
 docs/examples/go-ipfs-as-a-library/example-folder/Qm*
 /test/sharness/t0054-dag-car-import-export-data/*.car
@@ -48,3 +49,13 @@ cmd/btfs/update-darwin-amd64
 cmd/.DS_Store
 cmd/btfs/s
 cmd/btfs/btfs
+.DS_Store
+
+cmd/btfs/btfs.upgrade
+cmd/btfs/ttt
+cmd/btfs/tt
+cmd/btfs/t*
+cmd/btfs/btfs.1.*
+cmd/btfs/btfs.2.*
+cmd/btfs/btfs.3.*
+btfs.linux.*

@@ -10,8 +10,8 @@ import (
 
 	cmdenv "github.com/bittorrent/go-btfs/core/commands/cmdenv"
 
-	options "github.com/TRON-US/interface-go-btfs-core/options"
 	cmds "github.com/bittorrent/go-btfs-cmds"
+	options "github.com/bittorrent/interface-go-btfs-core/options"
 )
 
 var PubsubCmd = &cmds.Command{
@@ -249,7 +249,7 @@ To use, the daemon must be run with '--enable-pubsub-experiment'.
 		list := &stringList{make([]string, 0, len(peers))}
 
 		for _, peer := range peers {
-			list.Strings = append(list.Strings, peer.Pretty())
+			list.Strings = append(list.Strings, peer.String())
 		}
 		sort.Strings(list.Strings)
 		return cmds.EmitOnce(res, list)

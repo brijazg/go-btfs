@@ -7,7 +7,7 @@ import (
 
 	unixtest "github.com/bittorrent/go-btfs/core/coreunix/test"
 
-	nodepb "github.com/tron-us/go-btfs-common/protos/node"
+	nodepb "github.com/bittorrent/go-btfs-common/protos/node"
 
 	"github.com/gogo/protobuf/proto"
 )
@@ -16,13 +16,13 @@ func TestHostStatsSaveGet(t *testing.T) {
 	node := unixtest.HelpTestMockRepo(t, nil)
 
 	hs := &nodepb.StorageStat_Host{
-		Online:      true,
-		Uptime:      0.95,
-		Score:       0.88,
+		Online: true,
+		// Uptime:      0.95,
+		// Score:       0.88,
 		StorageUsed: 100000,
 		StorageCap:  10000000,
 	}
-	nodeId := node.Identity.Pretty()
+	nodeId := node.Identity.String()
 	err := SaveHostStatsIntoDatastore(context.Background(), node, nodeId, hs)
 	if err != nil {
 		t.Fatal(err)

@@ -2,7 +2,6 @@ package announce
 
 import (
 	"fmt"
-
 	"github.com/bittorrent/go-btfs/core/commands/cmdenv"
 	"github.com/bittorrent/go-btfs/core/commands/storage/helper"
 
@@ -184,7 +183,7 @@ $ btfs storage announce --host-storage-price=1000000`,
 			ns.ChallengePriceCustomized = cpc
 		}
 
-		err = helper.PutHostStorageConfig(n, ns)
+		err = helper.PutHostStorageConfig(req.Context, n, ns)
 		if err != nil {
 			return err
 		}

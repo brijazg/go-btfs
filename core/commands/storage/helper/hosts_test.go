@@ -10,11 +10,11 @@ import (
 	unixtest "github.com/bittorrent/go-btfs/core/coreunix/test"
 	"github.com/bittorrent/go-btfs/repo"
 
-	hubpb "github.com/tron-us/go-btfs-common/protos/hub"
-	nodepb "github.com/tron-us/go-btfs-common/protos/node"
+	hubpb "github.com/bittorrent/go-btfs-common/protos/hub"
+	nodepb "github.com/bittorrent/go-btfs-common/protos/node"
 
-	config "github.com/TRON-US/go-btfs-config"
 	"github.com/alecthomas/units"
+	config "github.com/bittorrent/go-btfs-config"
 	"github.com/gogo/protobuf/proto"
 )
 
@@ -32,7 +32,7 @@ func TestHostsSaveGet(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		stored, err := GetHostsFromDatastore(context.Background(), node, mode, 100)
+		stored, err := GetSPsFromDatastore(context.Background(), node, mode, 100)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -62,11 +62,12 @@ func TestHostStorageConfigPutGet(t *testing.T) {
 		BandwidthLimit:    999,
 		CollateralStake:   1000,
 	}
-	err := PutHostStorageConfig(node, ns)
+	ctx := context.TODO()
+	err := PutHostStorageConfig(ctx, node, ns)
 	if err != nil {
 		t.Fatal(err)
 	}
-	stored, err := GetHostStorageConfig(context.Background(), node)
+	stored, err := GetHostStorageConfig(ctx, node)
 	if err != nil {
 		t.Fatal(err)
 	}

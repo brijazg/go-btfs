@@ -4,24 +4,20 @@ import (
 	"context"
 	"fmt"
 	"runtime"
-	"strings"
 	"time"
 
 	"github.com/bittorrent/go-btfs/core"
 	"github.com/bittorrent/go-btfs/core/commands/storage/helper"
 
-	config "github.com/TRON-US/go-btfs-config"
-	iface "github.com/TRON-US/interface-go-btfs-core"
-	nodepb "github.com/tron-us/go-btfs-common/protos/node"
-	pb "github.com/tron-us/go-btfs-common/protos/status"
-	cgrpc "github.com/tron-us/go-btfs-common/utils/grpc"
-
 	"github.com/alecthomas/units"
-	"github.com/cenkalti/backoff/v4"
+	nodepb "github.com/bittorrent/go-btfs-common/protos/node"
+	pb "github.com/bittorrent/go-btfs-common/protos/status"
+	config "github.com/bittorrent/go-btfs-config"
+	iface "github.com/bittorrent/interface-go-btfs-core"
 	"github.com/gogo/protobuf/proto"
-	"github.com/ipfs/go-bitswap"
+	"github.com/ipfs/boxo/bitswap"
 	logging "github.com/ipfs/go-log"
-	ic "github.com/libp2p/go-libp2p-crypto"
+	ic "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/shirou/gopsutil/v3/cpu"
 )
 
@@ -32,15 +28,20 @@ type dcWrap struct {
 	config *config.Config
 }
 
-//Server URL for data collection
+// Server URL for data collection
 var (
 	log = logging.Logger("spin")
+	DC  *dcWrap
 )
 
 // other constants
 const (
-	// HeartBeat is how often we send data to server, at the moment set to 15 Minutes
-	heartBeat = 15 * time.Minute
+	// HeartBeat is how often we send data to server, at the moment set to 60 Minutes
+	heartBeat = 60 * time.Minute
+
+	heartBeatOnline = 24 * 60 * time.Minute
+
+	interReportOnlineDaily = 10 * time.Minute
 
 	// Expotentially delayed retries will be capped at this total time
 	maxRetryTotal = 10 * time.Minute
@@ -49,7 +50,7 @@ const (
 	updateTimeout = 30 * time.Second
 )
 
-//Go doesn't have a built in Max function? simple function to not have negatives values
+// Go doesn't have a built in Max function? simple function to not have negatives values
 func valOrZero(x uint64) uint64 {
 	if x < 0 {
 		return 0
@@ -81,6 +82,7 @@ func Analytics(api iface.CoreAPI, cfgRoot string, node *core.IpfsNode, BTFSVersi
 	dc.api = api
 	dc.pn = new(nodepb.Node)
 	dc.config = configuration
+	DC = dc
 
 	if isAnalyticsEnabled(dc.config) {
 		if dc.config.Experimental.Analytics != dc.config.Experimental.StorageHostEnabled {
@@ -97,7 +99,7 @@ func Analytics(api iface.CoreAPI, cfgRoot string, node *core.IpfsNode, BTFSVersi
 		if node.Identity == "" {
 			return
 		}
-		dc.pn.NodeId = node.Identity.Pretty()
+		dc.pn.NodeId = node.Identity.String()
 		dc.pn.HVal = hValue
 		dc.pn.BtfsVersion = BTFSVersion
 		dc.pn.OsType = runtime.GOOS
@@ -128,7 +130,8 @@ func Analytics(api iface.CoreAPI, cfgRoot string, node *core.IpfsNode, BTFSVersi
 	}
 
 	dc.setRoles()
-	go dc.collectionAgent(node)
+	go dc.collectionAgentOnline(node)
+	go dc.collectionAgentOnlineDaily(node)
 }
 
 func (dc *dcWrap) setRoles() {
@@ -215,37 +218,37 @@ func (dc *dcWrap) update(node *core.IpfsNode) []error {
 	return res
 }
 
-func (dc *dcWrap) sendData(node *core.IpfsNode, config *config.Config) {
-	sm, errs, err := dc.doPrepData(node)
-	if errs == nil {
-		errs = make([]error, 0)
-	}
-	var sb strings.Builder
-	if err != nil {
-		errs = append(errs, err)
-	}
-	for _, err := range errs {
-		sb.WriteString(err.Error())
-		sb.WriteRune('\n')
-	}
-	log.Debug(sb.String())
-	// If complete prep failure we return
-	if err != nil {
-		return
-	}
-
-	bo := backoff.NewExponentialBackOff()
-	bo.MaxElapsedTime = maxRetryTotal
-	backoff.Retry(func() error {
-		err := dc.doSendData(node.Context(), config, sm)
-		if err != nil {
-			log.Infof("failed to send data to status server: ", err)
-		} else {
-			log.Debug("sent analytics to status server")
-		}
-		return err
-	}, bo)
-}
+//func (dc *dcWrap) sendData(node *core.IpfsNode, config *config.Config) {
+//	sm, errs, err := dc.doPrepData(node)
+//	if errs == nil {
+//		errs = make([]error, 0)
+//	}
+//	var sb strings.Builder
+//	if err != nil {
+//		errs = append(errs, err)
+//	}
+//	for _, err := range errs {
+//		sb.WriteString(err.Error())
+//		sb.WriteRune('\n')
+//	}
+//	log.Debug(sb.String())
+//	// If complete prep failure we return
+//	if err != nil {
+//		return
+//	}
+//
+//	bo := backoff.NewExponentialBackOff()
+//	bo.MaxElapsedTime = maxRetryTotal
+//	backoff.Retry(func() error {
+//		err := dc.doSendData(node.Context(), config, sm)
+//		if err != nil {
+//			log.Infof("failed to send data to status server: ", err)
+//		} else {
+//			log.Debug("sent analytics to status server")
+//		}
+//		return err
+//	}, bo)
+//}
 
 // doPrepData gathers the latest analytics and returns (signed object, list of reporting errors, failure)
 func (dc *dcWrap) doPrepData(btfsNode *core.IpfsNode) (*pb.SignedMetrics, []error, error) {
@@ -275,13 +278,20 @@ func (dc *dcWrap) doPrepData(btfsNode *core.IpfsNode) (*pb.SignedMetrics, []erro
 	return sm, errs, nil
 }
 
-func (dc *dcWrap) doSendData(ctx context.Context, config *config.Config, sm *pb.SignedMetrics) error {
-	cb := cgrpc.StatusClient(config.Services.StatusServerDomain)
-	return cb.WithContext(ctx, func(ctx context.Context, client pb.StatusServiceClient) error {
-		_, err := client.UpdateMetricsAndDiscovery(ctx, sm)
-		return err
-	})
-}
+//func (dc *dcWrap) doSendData(ctx context.Context, config *config.Config, sm *pb.SignedMetrics) error {
+//	cb := cgrpc.StatusClient(config.Services.StatusServerDomain)
+//	return cb.WithContext(ctx, func(ctx context.Context, client pb.StatusServiceClient) error {
+//		_, err := client.UpdateMetricsAndDiscovery(ctx, sm)
+//		if err != nil {
+//			chain.CodeStatus = chain.ConstCodeError
+//			chain.ErrStatus = err
+//		} else {
+//			chain.CodeStatus = chain.ConstCodeSuccess
+//			chain.ErrStatus = nil
+//		}
+//		return err
+//	})
+//}
 
 func (dc *dcWrap) getPayload(btfsNode *core.IpfsNode) ([]byte, error) {
 	dn, err := dc.getDiscoveryNodes()
@@ -290,7 +300,7 @@ func (dc *dcWrap) getPayload(btfsNode *core.IpfsNode) ([]byte, error) {
 		log.Debug(err)
 	}
 	pn := &nodepb.PayLoadInfo{
-		NodeId:         btfsNode.Identity.Pretty(),
+		NodeId:         btfsNode.Identity.String(),
 		Node:           dc.pn,
 		DiscoveryNodes: dn,
 		LastTime:       time.Now(),
@@ -312,7 +322,7 @@ func (dc *dcWrap) getDiscoveryNodes() ([]*nodepb.DiscoveryNode, error) {
 	}
 	for _, p := range peers {
 		n := &nodepb.DiscoveryNode{}
-		n.ToNodeId = p.ID().Pretty()
+		n.ToNodeId = p.ID().String()
 		if latency, err := p.Latency(); err != nil {
 			n.ErrCode = nodepb.DiscoveryErrorCode_OTHER_REASON
 		} else {
@@ -323,20 +333,20 @@ func (dc *dcWrap) getDiscoveryNodes() ([]*nodepb.DiscoveryNode, error) {
 	return ns, nil
 }
 
-func (dc *dcWrap) collectionAgent(node *core.IpfsNode) {
-	tick := time.NewTicker(heartBeat)
-	defer tick.Stop()
-	// Force tick on immediate start
-	// make the configuration available in the for loop
-	for ; true; <-tick.C {
-		config, err := dc.node.Repo.Config()
-		if err != nil {
-			continue
-		}
-		// check config for explicit consent to data collect
-		// consent can be changed without reinitializing data collection
-		if isAnalyticsEnabled(config) {
-			dc.sendData(node, config)
-		}
-	}
-}
+//func (dc *dcWrap) collectionAgent(node *core.IpfsNode) {
+//	tick := time.NewTicker(heartBeat)
+//	defer tick.Stop()
+//	// Force tick on immediate start
+//	// make the configuration available in the for loop
+//	for ; true; <-tick.C {
+//		config, err := dc.node.Repo.Config()
+//		if err != nil {
+//			continue
+//		}
+//		// check config for explicit consent to data collect
+//		// consent can be changed without reinitializing data collection
+//		if isAnalyticsEnabled(config) {
+//			dc.sendData(node, config)
+//		}
+//	}
+//}

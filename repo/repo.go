@@ -5,8 +5,9 @@ import (
 	"io"
 
 	keystore "github.com/bittorrent/go-btfs/keystore"
+	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 
-	config "github.com/TRON-US/go-btfs-config"
+	config "github.com/bittorrent/go-btfs-config"
 	ds "github.com/ipfs/go-datastore"
 	filestore "github.com/ipfs/go-filestore"
 	ma "github.com/multiformats/go-multiaddr"
@@ -22,9 +23,12 @@ type Repo interface {
 	// to the returned config are not automatically persisted.
 	Config() (*config.Config, error)
 
+	UserResourceOverrides() (rcmgr.PartialLimitConfig, error)
+
 	// BackupConfig creates a backup of the current configuration file using
 	// the given prefix for naming.
 	BackupConfig(prefix string) (string, error)
+	BackUpConfigV2(suffix string) (string, error)
 
 	// SetConfig persists the given configuration struct to storage.
 	SetConfig(*config.Config) error

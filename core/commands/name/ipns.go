@@ -10,9 +10,9 @@ import (
 	cmdenv "github.com/bittorrent/go-btfs/core/commands/cmdenv"
 	namesys "github.com/bittorrent/go-btfs/namesys"
 
-	options "github.com/TRON-US/interface-go-btfs-core/options"
-	nsopts "github.com/TRON-US/interface-go-btfs-core/options/namesys"
 	cmds "github.com/bittorrent/go-btfs-cmds"
+	options "github.com/bittorrent/interface-go-btfs-core/options"
+	nsopts "github.com/bittorrent/interface-go-btfs-core/options/namesys"
 	logging "github.com/ipfs/go-log"
 	path "github.com/ipfs/go-path"
 )
@@ -93,7 +93,7 @@ Resolve the value of a dnslink:
 			if err != nil {
 				return err
 			}
-			name = self.ID().Pretty()
+			name = self.ID().String()
 		} else {
 			name = req.Arguments[0]
 		}

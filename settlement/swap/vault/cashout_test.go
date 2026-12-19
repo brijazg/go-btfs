@@ -23,6 +23,7 @@ var (
 )
 
 func TestCashout(t *testing.T) {
+	vault.RestartFixCashOutStatusLock = false
 	vaultAddress := common.HexToAddress("abcd")
 	recipientAddress := common.HexToAddress("efff")
 	txHash := common.HexToHash("dddd")
@@ -42,13 +43,13 @@ func TestCashout(t *testing.T) {
 	cashoutService := vault.NewCashoutService(
 		store,
 		backendmock.New(
-			backendmock.WithTransactionByHashFunc(func(ctx context.Context, hash common.Hash) (tx *types.Transaction, isPending bool, err error) {
+			backendmock.WithTransactionByHashFunc(func(_ context.Context, hash common.Hash) (tx *types.Transaction, isPending bool, err error) {
 				if hash != txHash {
 					t.Fatalf("fetching wrong transaction. wanted %v, got %v", txHash, hash)
 				}
 				return nil, false, nil
 			}),
-			backendmock.WithTransactionReceiptFunc(func(ctx context.Context, hash common.Hash) (*types.Receipt, error) {
+			backendmock.WithTransactionReceiptFunc(func(_ context.Context, hash common.Hash) (*types.Receipt, error) {
 				if hash != txHash {
 					t.Fatalf("fetching receipt for transaction. wanted %v, got %v", txHash, hash)
 				}
@@ -63,7 +64,7 @@ func TestCashout(t *testing.T) {
 					Logs: []*types.Log{
 						{
 							Address: vaultAddress,
-							Topics:  []common.Hash{chequeCashedEventType.ID, cheque.Beneficiary.Hash(), recipientAddress.Hash(), cheque.Beneficiary.Hash()},
+							Topics:  []common.Hash{chequeCashedEventType.ID, common.BytesToHash(cheque.Beneficiary.Bytes()), common.BytesToHash(recipientAddress.Bytes()), common.BytesToHash(cheque.Beneficiary.Bytes())},
 							Data:    logData,
 						},
 					},
@@ -80,10 +81,16 @@ func TestCashout(t *testing.T) {
 				}
 				return cheque, nil
 			}),
+			chequestoremock.WithLastReceivedChequeFunc(func(vault common.Address) (*vault.SignedCheque, error) {
+				if vault != vaultAddress {
+					t.Fatalf("using wrong vault. wanted %v, got %v", vaultAddress, vault)
+				}
+				return cheque, nil
+			}),
 		),
 	)
 
-	returnedTxHash, err := cashoutService.CashCheque(context.Background(), vaultAddress, recipientAddress)
+	returnedTxHash, err := cashoutService.CashCheque(context.Background(), vaultAddress, recipientAddress, TOKEN)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +99,7 @@ func TestCashout(t *testing.T) {
 		t.Fatalf("returned wrong transaction hash. wanted %v, got %v", txHash, returnedTxHash)
 	}
 
-	status, err := cashoutService.CashoutStatus(context.Background(), vaultAddress)
+	status, err := cashoutService.CashoutStatus(context.Background(), vaultAddress, TOKEN)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,6 +124,7 @@ func TestCashout(t *testing.T) {
 }
 
 func TestCashoutBounced(t *testing.T) {
+	vault.RestartFixCashOutStatusLock = false
 	vaultAddress := common.HexToAddress("abcd")
 	recipientAddress := common.HexToAddress("efff")
 	txHash := common.HexToHash("dddd")
@@ -136,13 +144,13 @@ func TestCashoutBounced(t *testing.T) {
 	cashoutService := vault.NewCashoutService(
 		store,
 		backendmock.New(
-			backendmock.WithTransactionByHashFunc(func(ctx context.Context, hash common.Hash) (*types.Transaction, bool, error) {
+			backendmock.WithTransactionByHashFunc(func(_ context.Context, hash common.Hash) (*types.Transaction, bool, error) {
 				if hash != txHash {
 					t.Fatalf("fetching wrong transaction. wanted %v, got %v", txHash, hash)
 				}
 				return nil, false, nil
 			}),
-			backendmock.WithTransactionReceiptFunc(func(ctx context.Context, hash common.Hash) (*types.Receipt, error) {
+			backendmock.WithTransactionReceiptFunc(func(_ context.Context, hash common.Hash) (*types.Receipt, error) {
 				if hash != txHash {
 					t.Fatalf("fetching receipt for transaction. wanted %v, got %v", txHash, hash)
 				}
@@ -157,7 +165,7 @@ func TestCashoutBounced(t *testing.T) {
 					Logs: []*types.Log{
 						{
 							Address: vaultAddress,
-							Topics:  []common.Hash{chequeCashedEventType.ID, cheque.Beneficiary.Hash(), recipientAddress.Hash(), cheque.Beneficiary.Hash()},
+							Topics:  []common.Hash{chequeCashedEventType.ID, common.BytesToHash(cheque.Beneficiary.Bytes()), common.BytesToHash(recipientAddress.Bytes()), common.BytesToHash(cheque.Beneficiary.Bytes())},
 							Data:    chequeCashedLogData,
 						},
 						{
@@ -178,10 +186,16 @@ func TestCashoutBounced(t *testing.T) {
 				}
 				return cheque, nil
 			}),
+			chequestoremock.WithLastReceivedChequeFunc(func(vault common.Address) (*vault.SignedCheque, error) {
+				if vault != vaultAddress {
+					t.Fatalf("using wrong vault. wanted %v, got %v", vaultAddress, vault)
+				}
+				return cheque, nil
+			}),
 		),
 	)
 
-	returnedTxHash, err := cashoutService.CashCheque(context.Background(), vaultAddress, recipientAddress)
+	returnedTxHash, err := cashoutService.CashCheque(context.Background(), vaultAddress, recipientAddress, TOKEN)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +204,7 @@ func TestCashoutBounced(t *testing.T) {
 		t.Fatalf("returned wrong transaction hash. wanted %v, got %v", txHash, returnedTxHash)
 	}
 
-	status, err := cashoutService.CashoutStatus(context.Background(), vaultAddress)
+	status, err := cashoutService.CashoutStatus(context.Background(), vaultAddress, TOKEN)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,6 +229,7 @@ func TestCashoutBounced(t *testing.T) {
 }
 
 func TestCashoutStatusReverted(t *testing.T) {
+	vault.RestartFixCashOutStatusLock = false
 	vaultAddress := common.HexToAddress("abcd")
 	recipientAddress := common.HexToAddress("efff")
 	txHash := common.HexToHash("dddd")
@@ -235,13 +250,13 @@ func TestCashoutStatusReverted(t *testing.T) {
 	cashoutService := vault.NewCashoutService(
 		store,
 		backendmock.New(
-			backendmock.WithTransactionByHashFunc(func(ctx context.Context, hash common.Hash) (tx *types.Transaction, isPending bool, err error) {
+			backendmock.WithTransactionByHashFunc(func(_ context.Context, hash common.Hash) (tx *types.Transaction, isPending bool, err error) {
 				if hash != txHash {
 					t.Fatalf("fetching wrong transaction. wanted %v, got %v", txHash, hash)
 				}
 				return nil, false, nil
 			}),
-			backendmock.WithTransactionReceiptFunc(func(ctx context.Context, hash common.Hash) (*types.Receipt, error) {
+			backendmock.WithTransactionReceiptFunc(func(_ context.Context, hash common.Hash) (*types.Receipt, error) {
 				if hash != txHash {
 					t.Fatalf("fetching receipt for transaction. wanted %v, got %v", txHash, hash)
 				}
@@ -261,10 +276,16 @@ func TestCashoutStatusReverted(t *testing.T) {
 				}
 				return cheque, nil
 			}),
+			chequestoremock.WithLastReceivedChequeFunc(func(vault common.Address) (*vault.SignedCheque, error) {
+				if vault != vaultAddress {
+					t.Fatalf("using wrong vault. wanted %v, got %v", vaultAddress, vault)
+				}
+				return cheque, nil
+			}),
 		),
 	)
 
-	returnedTxHash, err := cashoutService.CashCheque(context.Background(), vaultAddress, recipientAddress)
+	returnedTxHash, err := cashoutService.CashCheque(context.Background(), vaultAddress, recipientAddress, TOKEN)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +294,7 @@ func TestCashoutStatusReverted(t *testing.T) {
 		t.Fatalf("returned wrong transaction hash. wanted %v, got %v", txHash, returnedTxHash)
 	}
 
-	status, err := cashoutService.CashoutStatus(context.Background(), vaultAddress)
+	status, err := cashoutService.CashoutStatus(context.Background(), vaultAddress, TOKEN)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,6 +310,7 @@ func TestCashoutStatusReverted(t *testing.T) {
 }
 
 func TestCashoutStatusPending(t *testing.T) {
+	vault.RestartFixCashOutStatusLock = false
 	vaultAddress := common.HexToAddress("abcd")
 	recipientAddress := common.HexToAddress("efff")
 	txHash := common.HexToHash("dddd")
@@ -307,7 +329,7 @@ func TestCashoutStatusPending(t *testing.T) {
 	cashoutService := vault.NewCashoutService(
 		store,
 		backendmock.New(
-			backendmock.WithTransactionByHashFunc(func(ctx context.Context, hash common.Hash) (tx *types.Transaction, isPending bool, err error) {
+			backendmock.WithTransactionByHashFunc(func(_ context.Context, hash common.Hash) (tx *types.Transaction, isPending bool, err error) {
 				if hash != txHash {
 					t.Fatalf("fetching wrong transaction. wanted %v, got %v", txHash, hash)
 				}
@@ -324,10 +346,16 @@ func TestCashoutStatusPending(t *testing.T) {
 				}
 				return cheque, nil
 			}),
+			chequestoremock.WithLastReceivedChequeFunc(func(vault common.Address) (*vault.SignedCheque, error) {
+				if vault != vaultAddress {
+					t.Fatalf("using wrong vault. wanted %v, got %v", vaultAddress, vault)
+				}
+				return cheque, nil
+			}),
 		),
 	)
 
-	returnedTxHash, err := cashoutService.CashCheque(context.Background(), vaultAddress, recipientAddress)
+	returnedTxHash, err := cashoutService.CashCheque(context.Background(), vaultAddress, recipientAddress, TOKEN)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +364,7 @@ func TestCashoutStatusPending(t *testing.T) {
 		t.Fatalf("returned wrong transaction hash. wanted %v, got %v", txHash, returnedTxHash)
 	}
 
-	status, err := cashoutService.CashoutStatus(context.Background(), vaultAddress)
+	status, err := cashoutService.CashoutStatus(context.Background(), vaultAddress, TOKEN)
 	if err != nil {
 		t.Fatal(err)
 	}

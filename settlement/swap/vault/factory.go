@@ -2,6 +2,7 @@ package vault
 
 import (
 	"bytes"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"math/big"
@@ -11,13 +12,16 @@ import (
 	"github.com/bittorrent/go-btfs/transaction"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/libp2p/go-libp2p-core/peer"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/patrickmn/go-cache"
 	"golang.org/x/net/context"
 )
 
 var (
-	ErrInvalidFactory       = errors.New("not a valid factory contract")
+	ErrInvalidFactory = errors.New(`not a valid factory contract;
+	The correct way to upgrade:
+		1.Make sure the current version is version 1.6.0 (or other 1.x versions)
+		2.Refer to the official documentation to upgrade (https://docs.btfs.io/docs/tutorials-on-upgrading-btfs-v10-to-btfs-v20-mainnet) (Copy this link to open in your browser)`)
 	ErrNotDeployedByFactory = errors.New("vault not deployed by factory")
 	errDecodeABI            = errors.New("could not decode abi data")
 
@@ -29,8 +33,8 @@ var (
 type Factory interface {
 	// ERC20Address returns the token for which this factory deploys vaults.
 	ERC20Address(ctx context.Context) (common.Address, error)
-	// Deploy deploys a new vault and returns once the transaction has been submitted.
-	Deploy(ctx context.Context, issuer common.Address, vaultLogic common.Address, nonce common.Hash, peerId string, tokenAddress common.Address) (common.Hash, error)
+	// Deploy return the existed one if already deployed, otherwise deploy one and return the trxHash
+	Deploy(ctx context.Context, issuer common.Address, vaultLogic common.Address, peerId string, tokenAddress common.Address) (vault common.Address, trx common.Hash, err error)
 	// WaitDeployed waits for the deployment transaction to confirm and returns the vault address
 	WaitDeployed(ctx context.Context, txHash common.Hash) (common.Address, error)
 	// VerifyBytecode checks that the factory is valid.
@@ -72,12 +76,51 @@ func NewFactory(backend transaction.Backend, transactionService transaction.Serv
 	}
 }
 
-// Deploy deploys a new vault and returns once the transaction has been submitted.
+// Deploy return the existed one if already deployed, otherwise deploy one and return the trxHash
 func (c *factory) Deploy(
 	ctx context.Context,
 	issuer common.Address,
 	vaultLogic common.Address,
-	nonce common.Hash,
+	peerId string,
+	erc20Address common.Address,
+) (vault common.Address, trx common.Hash, err error) {
+
+	_peerId, err := peer.Decode(peerId)
+	if err != nil {
+		return
+	}
+
+	// check whether vault has already been deployed
+	zeroAddr := common.Address{}
+	vault, err = c.GetPeerVault(ctx, _peerId)
+	if err != nil {
+		return
+	}
+	if vault != zeroAddr {
+		var vaultImpl common.Address
+		vaultImpl, err = GetVaultImpl(ctx, vault, c.transactionService)
+		if err != nil {
+			return
+		}
+		if vaultImpl != vaultLogic {
+			fmt.Printf("you already have one vault, you can upgrade it via `btfs vault upgrade` command")
+		}
+		return
+	}
+
+	// deploy one new vault, and return the trxHash
+	err = checkBalance(ctx, c.backend, issuer)
+	if err != nil {
+		return
+	}
+	trx, err = c.deployVault(ctx, issuer, vaultLogic, peerId, erc20Address)
+	return
+}
+
+func (c *factory) deployVault(
+	ctx context.Context,
+	issuer common.Address,
+	vaultLogic common.Address,
 	peerId string,
 	erc20Address common.Address,
 ) (common.Hash, error) {
@@ -85,6 +128,13 @@ func (c *factory) Deploy(
 	if err != nil {
 		return common.Hash{}, err
 	}
+
+	nonceBytes := make([]byte, 32)
+	_, err = rand.Read(nonceBytes)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	nonce := common.BytesToHash(nonceBytes)
 
 	callData, err := factoryABI.Pack("deployVault", issuer, vaultLogic, nonce, peerId, initCallData)
 	if err != nil {
@@ -236,7 +286,8 @@ func (c *factory) IsVaultCompatibleBetween(ctx context.Context, peerID1, peerID2
 	return
 }
 
-/*GetPeerVaultWithCache query peer's vault address deployed by this factory.
+/*
+GetPeerVaultWithCache query peer's vault address deployed by this factory.
 Return cached if cache exists, otherwise query from BTTC.
 */
 func (c *factory) GetPeerVaultWithCache(ctx context.Context, peerID peer.ID) (vault common.Address, err error) {
