@@ -1,0 +1,45 @@
+name: BTFS gateway accessibility audit
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+      - "release-*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: btfs-axe-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gateway-axe:
+    name: Gateway HTML WCAG 2.2 AA
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install pinned browser test dependencies
+        run: npm install --no-save --package-lock=false playwright@1.62.0 @axe-core/playwright@4.10.2
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Run axe-core against BTFS directory template
+        run: node scripts/accessibility/axe-gateway.mjs
+      - name: Upload axe results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: btfs-gateway-axe-results
+          path: axe-results.json
+          if-no-files-found: warn
+          retention-days: 14
