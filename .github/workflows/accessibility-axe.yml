@@ -1,0 +1,84 @@
+name: BTFS gateway accessibility (axe)
+
+on:
+  push:
+    branches:
+      - master
+      - "accessibility/**"
+  pull_request:
+    branches:
+      - master
+      - "release-*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: btfs-axe-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gateway-axe:
+    name: axe-core WCAG 2.2 AA — gateway templates
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install isolated audit tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/a11y"
+          npm install --prefix "$RUNNER_TEMP/a11y" --no-audit --no-fund playwright axe-core
+          "$RUNNER_TEMP/a11y/node_modules/.bin/playwright" install --with-deps chromium
+
+      - name: Audit BTFS and IPFS gateway templates
+        env:
+          A11Y_NODE_MODULES: ${{ runner.temp }}/a11y/node_modules
+        run: |
+          cat > "$RUNNER_TEMP/a11y/audit.cjs" <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const { chromium } = require(path.join(process.env.A11Y_NODE_MODULES, "playwright"));
+          const axePath = require.resolve(path.join(process.env.A11Y_NODE_MODULES, "axe-core/axe.min.js"));
+          const targets = [
+            "core/corehttp/gateway/assets/src/directory-index.html",
+            "core/corehttp/gateway/assets/src/dag-index.html",
+          ];
+
+          (async () => {
+            const browser = await chromium.launch({ headless: true });
+            let failed = false;
+            try {
+              for (const file of targets) {
+                const page = await browser.newPage();
+                await page.setContent(fs.readFileSync(file, "utf8"), { waitUntil: "load" });
+                await page.addScriptTag({ path: axePath });
+                const result = await page.evaluate(async () => window.axe.run(document, {
+                  runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"] },
+                }));
+                console.log(JSON.stringify({
+                  file,
+                  passes: result.passes.length,
+                  incomplete: result.incomplete.length,
+                  violations: result.violations.map(({ id, impact, description, nodes }) => ({
+                    id, impact, description,
+                    nodes: nodes.map(({ target, failureSummary }) => ({ target, failureSummary })),
+                  })),
+                }, null, 2));
+                if (result.violations.length) failed = true;
+                await page.close();
+              }
+            } finally {
+              await browser.close();
+            }
+            if (failed) process.exitCode = 1;
+          })().catch(error => { console.error(error); process.exitCode = 1; });
+          NODE
+          node "$RUNNER_TEMP/a11y/audit.cjs"
