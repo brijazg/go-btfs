@@ -9,9 +9,9 @@ const template = await readFile(templatePath, "utf8");
 const css = await readFile(cssPath, "utf8");
 
 function renderFixture(source) {
-  return source.replace(/\\{\\{([\\s\\S]*?)\\}\\}/g, (_match, rawExpression) => {
+  return source.replace(/\{\{([\s\S]*?)\}\}/g, (_match, rawExpression) => {
     const expression = rawExpression.trim().replace(/^-|-$/g, "").trim();
-    if (/^(?:\\$root\\s*:=|if\\b|else\\b|end\\b|range\\b|with\\b)/.test(expression)) return "";
+    if (/^(?:\$root\s*:=|if\b|else\b|end\b|range\b|with\b)/.test(expression)) return "";
     if (expression.includes(".BackLink")) return "../";
     if (expression.includes(".GatewayURL")) return "https://gateway.btfs.io";
     if (expression.includes(".ShortHash")) return "bafy-short-id";
