@@ -16,13 +16,13 @@ a {
 }
 
 a:hover {
-	color:#00b0e9;
+	color:#0b5f86;
 	text-decoration:underline
 }
 
 a:active,
 a:visited {
-	color:#00b0e9
+	color:#0b5f86
 }
 
 strong {
@@ -49,10 +49,15 @@ tr:nth-of-type(even) {
 	background-color:#f7f8fa
 }
 
-td {
+td, th {
 	border-top:1px solid #d9dbe2;
 	padding:.65em;
-	vertical-align:top
+	vertical-align:top;
+	text-align:left
+}
+
+th {
+	font-weight:700
 }
 
 #page-header {
@@ -71,12 +76,9 @@ td {
 	color:#233b70
 }
 
-#page-header a:active {
-	color:#9ad4db
-}
-
+#page-header a:active,
 #page-header a:hover {
-	color:#6b96f8
+	color:#233b70
 }
 
 #page-header-logo {
@@ -106,7 +108,7 @@ td {
 }
 
 #page-header-menu svg:hover {
-	fill:#6b96f8
+	fill:#233b70
 }
 
 .menu-item-narrow {
@@ -137,8 +139,20 @@ td {
 }
 
 .ipfs-hash, .btfs-hash {
-	color:#7f8491;
+	color:#626a78;
 	font-family:monospace
+}
+
+.sr-only {
+	position:absolute;
+	width:1px;
+	height:1px;
+	padding:0;
+	margin:-1px;
+	overflow:hidden;
+	clip:rect(0,0,0,0);
+	white-space:nowrap;
+	border:0
 }
 
 @media only screen and (max-width:500px) {
@@ -180,7 +194,7 @@ td {
 	tr:nth-of-type(even) {
 		background-color:transparent
 	}
-	td {
+	td, th {
 		border-top:1px solid #000
 	}
 }
